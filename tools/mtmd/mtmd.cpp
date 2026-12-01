@@ -153,6 +153,7 @@ struct mtmd_bitmap {
     std::string id; // optional user-defined id, for ex: can be set to image hash, useful for KV cache tracking
     bool is_audio = false; // true if the bitmap is audio
     bool mergeable = false; // [QWEN_VIDEO] set only on frames of the same video
+    int32_t max_tokens = -1; // optional per-image token cap for dynamic-resolution models (<= 0 = default)
 
     // lazy-loaded bitmap
     mtmd_bitmap_lazy_callback lazy_callback = nullptr;
@@ -189,10 +190,11 @@ struct mtmd_bitmap {
     }
 
     bool can_merge_with(const mtmd_bitmap & other) const {
-        // [QWEN_VIDEO] can (temporal) merge if both are images with same size
+        // [QWEN_VIDEO] can (temporal) merge if both are images with same size and token cap
         return mergeable && other.mergeable
             && !is_audio && !other.is_audio
-            && nx == other.nx && ny == other.ny;
+            && nx == other.nx && ny == other.ny
+            && max_tokens == other.max_tokens;
     }
 
   private:
@@ -472,6 +474,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* weights_on_demand */ false,
     };
     return params;
 }
@@ -575,6 +578,7 @@ struct mtmd_context {
             /* cb_eval           */ ctx_params.cb_eval,
             /* cb_eval_user_data */ ctx_params.cb_eval_user_data,
             /* no_alloc          */ no_alloc,
+            /* weights_on_demand */ ctx_params.weights_on_demand && !no_alloc,
             /* progress_callback */ ctx_params.progress_callback,
             /* progress_callback_user_data */ ctx_params.progress_callback_user_data,
         };
@@ -1376,7 +1380,7 @@ struct mtmd_tokenizer {
                 img_u8.cpy_buf(bmp->get_ro_buf());
 
                 // preprocess image
-                mtmd_image_preproc_out tmp_preproc_out = ctx->image_preproc->preprocess(img_u8);
+                mtmd_image_preproc_out tmp_preproc_out = ctx->image_preproc->preprocess(img_u8, bmp->max_tokens);
 
                 // move entries and grid dimensions to the "global" preproc_out
                 for (auto & entry : tmp_preproc_out.entries) {
@@ -2209,6 +2213,59 @@ int mtmd_get_audio_sample_rate(const mtmd_context * ctx) {
     return clip_get_hparams(ctx->ctx_a)->audio_sample_rate;
 }
 
+bool mtmd_load_weights(mtmd_context * ctx, bool use_gpu) {
+    if (ctx == nullptr) {
+        return false;
+    }
+    for (clip_ctx * c : { ctx->ctx_v, ctx->ctx_a, ctx->ctx_gen_a }) {
+        if (c != nullptr && !clip_load_weights(c, use_gpu)) {
+            mtmd_free_weights(ctx);
+            return false;
+        }
+    }
+    return true;
+}
+
+void mtmd_free_weights(mtmd_context * ctx) {
+    if (ctx == nullptr) {
+        return;
+    }
+    for (clip_ctx * c : { ctx->ctx_v, ctx->ctx_a, ctx->ctx_gen_a }) {
+        clip_free_weights(c);
+    }
+}
+
+bool mtmd_weights_loaded(const mtmd_context * ctx) {
+    if (ctx == nullptr) {
+        return false;
+    }
+    for (const clip_ctx * c : { ctx->ctx_v, ctx->ctx_a, ctx->ctx_gen_a }) {
+        if (c != nullptr && !clip_weights_loaded(c)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int mtmd_get_image_max_tokens(const mtmd_context * ctx) {
+    if (!ctx || !ctx->ctx_v) {
+        return -1;
+    }
+    return clip_get_image_max_tokens(ctx->ctx_v);
+}
+
+int mtmd_get_image_patch_align(const mtmd_context * ctx) {
+    if (!ctx || !ctx->ctx_v) {
+        return -1;
+    }
+    const auto * hp = clip_get_hparams(ctx->ctx_v);
+    if (!hp || hp->patch_size <= 0) {
+        return -1;
+    }
+    const int merge = hp->n_merge > 0 ? hp->n_merge : 1;
+    return hp->patch_size * merge;
+}
+
 const char * mtmd_get_marker(const mtmd_context * ctx) {
     return ctx->media_marker.c_str();
 }
@@ -2276,6 +2333,16 @@ void mtmd_bitmap_set_id(mtmd_bitmap * bitmap, const char * id) {
 
 void mtmd_bitmap_set_mergeable(mtmd_bitmap * bitmap, bool mergeable) {
     bitmap->mergeable = mergeable;
+}
+
+void mtmd_bitmap_set_max_tokens(mtmd_bitmap * bitmap, int32_t max_tokens) {
+    if (bitmap) {
+        bitmap->max_tokens = max_tokens;
+    }
+}
+
+int32_t mtmd_bitmap_get_max_tokens(const mtmd_bitmap * bitmap) {
+    return bitmap ? bitmap->max_tokens : -1;
 }
 
 mtmd_bitmap * mtmd_bitmap_init_lazy(const mtmd_context * ctx,

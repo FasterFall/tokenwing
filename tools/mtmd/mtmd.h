@@ -122,6 +122,10 @@ struct mtmd_context_params {
     // If it returns false, model loading is immediately aborted.
     mtmd_progress_callback progress_callback;
     void * progress_callback_user_data;
+
+    // if true, the encoders' weights are not loaded at init: tokenizing works from the model's hyperparameters,
+    // encoding needs mtmd_load_weights() first (default: false)
+    bool weights_on_demand;
 };
 
 MTMD_API const char * mtmd_default_marker(void);
@@ -152,6 +156,22 @@ MTMD_API bool mtmd_support_audio(const mtmd_context * ctx);
 // get audio sample rate in Hz, for example 16000 for Whisper
 // return -1 if audio is not supported
 MTMD_API int mtmd_get_audio_sample_rate(const mtmd_context * ctx);
+
+// weights on demand (mtmd_context_params.weights_on_demand): load the encoders' weights and allocate their compute
+// buffers - on the context's device when use_gpu (and the context was made with use_gpu), else on the CPU; false =
+// not loaded, nothing left allocated. A context made without weights_on_demand has them loaded from the start
+MTMD_API bool mtmd_load_weights(mtmd_context * ctx, bool use_gpu);
+// free the weights, the compute buffers and the backends (tokenizing keeps working)
+MTMD_API void mtmd_free_weights(mtmd_context * ctx);
+MTMD_API bool mtmd_weights_loaded(const mtmd_context * ctx);
+
+// get maximum vision output tokens per image for dynamic-resolution vision models
+// return -1 if vision is not supported or model uses fixed resolution
+MTMD_API int mtmd_get_image_max_tokens(const mtmd_context * ctx);
+
+// get spatial pixel alignment (patch_size * spatial_merge_size) for vision inputs
+// return -1 if vision is not supported
+MTMD_API int mtmd_get_image_patch_align(const mtmd_context * ctx);
 
 // get the current marker string
 MTMD_API const char * mtmd_get_marker(const mtmd_context * ctx);
@@ -186,6 +206,9 @@ MTMD_API const char * mtmd_bitmap_get_id(const mtmd_bitmap * bitmap);
 MTMD_API void         mtmd_bitmap_set_id(mtmd_bitmap * bitmap, const char * id);
 // if true, this bitmap can be merged (temporal merge) with an adjacent mergeable bitmap by certain video input models
 MTMD_API void         mtmd_bitmap_set_mergeable(mtmd_bitmap * bitmap, bool mergeable);
+// optional per-image max vision tokens override for dynamic-resolution models (<= 0 uses model/context default)
+MTMD_API void         mtmd_bitmap_set_max_tokens(mtmd_bitmap * bitmap, int32_t max_tokens);
+MTMD_API int32_t      mtmd_bitmap_get_max_tokens(const mtmd_bitmap * bitmap);
 
 // mtmd_bitmap lazy
 //
@@ -508,6 +531,8 @@ struct bitmap {
     size_t n_bytes() const { return mtmd_bitmap_get_n_bytes(ptr.get()); }
     std::string id() const { return mtmd_bitmap_get_id(ptr.get()); }
     void set_id(const char * id) const { mtmd_bitmap_set_id(ptr.get(), id); }
+    void set_max_tokens(int32_t max_tokens) const { mtmd_bitmap_set_max_tokens(ptr.get(), max_tokens); }
+    int32_t max_tokens() const { return mtmd_bitmap_get_max_tokens(ptr.get()); }
 };
 
 struct bitmaps {

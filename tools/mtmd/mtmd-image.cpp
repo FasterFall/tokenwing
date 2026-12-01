@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 void mtmd_image_preproc_out::append(const clip_hparams & hparams, const clip_image_u8 & img, bool normalized) {
@@ -773,24 +774,38 @@ mtmd_image_preproc_out mtmd_image_preprocessor_fixed_size::preprocess(const clip
 // mtmd_image_preprocessor_dyn_size
 //
 
-clip_image_size mtmd_image_preprocessor_dyn_size::get_target_size(const clip_hparams & hparams, const clip_image_size & original_size) {
+clip_image_size mtmd_image_preprocessor_dyn_size::get_target_size(const clip_hparams & hparams, const clip_image_size & original_size, int32_t max_tokens_override) {
     GGML_ASSERT(hparams.image_min_pixels > 0 && hparams.image_max_pixels > 0);
     // the original pixtral model doesn't have n_merge
     const int cur_merge = hparams.n_merge;
+    const int align_size = hparams.patch_size * cur_merge;
+    int eff_min_pixels = hparams.image_min_pixels;
+    int eff_max_pixels = hparams.image_max_pixels;
+    if (max_tokens_override > 0 && align_size > 0) {
+        const int64_t patch_area = (int64_t) align_size * align_size;
+        const int64_t req_pixels = (int64_t) max_tokens_override * patch_area;
+        const int64_t clamped    = std::min<int64_t>(hparams.image_max_pixels, req_pixels);
+        eff_max_pixels = (int) std::max<int64_t>(patch_area, std::min<int64_t>(clamped, std::numeric_limits<int>::max()));
+        eff_min_pixels = std::min(eff_min_pixels, eff_max_pixels);
+    }
     return img_tool::calc_size_preserved_ratio(
         original_size,
         {
-            /* align_size      */ hparams.patch_size * cur_merge,
-            /* min_pixels      */ hparams.image_min_pixels,
-            /* max_pixels      */ hparams.image_max_pixels,
+            /* align_size      */ align_size,
+            /* min_pixels      */ eff_min_pixels,
+            /* max_pixels      */ eff_max_pixels,
             /* longest_edge    */ 0,
             /* round_half_even */ hparams.image_round_half_even,
         });
 }
 
 mtmd_image_preproc_out mtmd_image_preprocessor_dyn_size::preprocess(const clip_image_u8 & img) const {
+    return preprocess(img, -1);
+}
+
+mtmd_image_preproc_out mtmd_image_preprocessor_dyn_size::preprocess(const clip_image_u8 & img, int32_t max_tokens_override) const {
     clip_image_u8 resized_image;
-    const clip_image_size target_size = get_target_size(hparams, img.get_size());
+    const clip_image_size target_size = get_target_size(hparams, img.get_size(), max_tokens_override);
     img_tool::resize(img, resized_image, target_size,
                         hparams.image_resize_algo,
                         hparams.image_resize_pad,

@@ -188,6 +188,8 @@ struct llama_moe_stream_p1 {
     int64_t     vram_free = 0;      // --moe-stream-vram-free: end-state keep-free that sizes N; 0 = off
     int64_t     vram_scratch = -1;  // --moe-stream-vram-scratch: the op scratch pool mapped before the check, bytes; -1 = derived by llama_context, 0 = not mapped
     int64_t     vram_growth = 0;    // --moe-stream-vram-growth: the fit's reserve for lazy allocations; 0 = derived
+    bool        mtp_on_pool_dev = false;   // --spec-type draft-mtp loads NextN on the pool's GPU; ctx_dft is created after vx_setup
+    int64_t     mtp_ctx_bytes   = 0;       // NextN KV/recurrent bytes ctx_dft allocates on the pool's GPU after vx_setup
     std::string correction_file;   // --moe-stream-correction FILE: the trained correction of the router-trick guess, "" = off
     uint64_t    correction_base = 0, correction_size = 0;   // the file is the `size` bytes at `base` of correction_file (the word `model`: data appended to the model file); 0 = the whole file
     bool        idle_load      = false;   // --moe-stream-idle-load 1 or 2 (idle-time loading)
@@ -203,6 +205,16 @@ struct llama_moe_stream_p1 {
     int32_t     prompt_split_places = 128;   // --moe-stream-prompt-split-places N
     bool        gpu_wave_skip_zero = false;   // --moe-stream-gpu-wave-skip-zero 1
     bool        gpu_skip_zero  = false;   // the GPU one-token mmvq writes 0 for the VRAM pool's zero slices
+    bool        prefill_fast   = false;   // --moe-stream-prefill-fast 1
+    bool        mmq_moe_opt    = false;   // --moe-stream-mmq-moe-opt 1
+    bool        gpu_moe_fused  = false;   // --moe-stream-gpu-moe-fused 1
+    int64_t     pinned_ring    = 0;       // --moe-stream-pinned-ring SIZE
+    bool        pinned_ring_auto     = false;   // the ring is used only when a timed copy shows it faster than the plain copy (the prefill group's default)
+    bool        lm_bf16        = false;   // --moe-stream-lm-bf16 1
+    bool        lend_output    = false;   // --moe-stream-lend-output 1
+    bool        qsa_fused      = false;   // --moe-stream-qsa-fused 1
+    bool        hc_fused       = false;   // --moe-stream-hc-fused 1
+    bool        ple_fast       = false;   // --moe-stream-ple-fast 1
     bool        plan           = false;   // --moe-stream-plan 1, the waiting list with late binding (decode words)
     bool        plan_bind_early = false;  // test only - every list entry is bound the moment it is added
     bool        drop_stale     = false;   // at its target's start, entries it did not pick go, and their started reads'
@@ -265,6 +277,7 @@ struct llama_moe_stream_p1 {
     bool        layer_major = false;   // --moe-stream-layer-major 1 (llama_context's prompt loop; the engine only carries it)
     uint32_t    layer_major_batch = 0; // --moe-stream-layer-major-batch (the cap of llama_context's n_batch raise; 0 = n_ctx)
     bool        vram_lend_prompt  = false; // --moe-stream-vram-lend-prompt 1
+    bool        vram_release      = false; // the VRAM pool in mapped chunks, so its memory can be given back at run time (llama_moe_stream_vram_give)
     int32_t     vram_lend_short   = 64;    // --moe-stream-vram-lend-short N (prompt calls of <= N tokens in the real buffer)
     bool        timing            = false; // --moe-stream-timing 1 (where a call's time goes; see llama_moe_stream::tm_us)
     int32_t     out_check         = 16;    // --moe-stream-out-check N (the output's NaN / Inf check: every prompt call + every Nth reply call; 0 = off)
@@ -288,6 +301,7 @@ struct llama_moe_stream_p1 {
     std::vector<int32_t> wl_dev_of;   // per block: the index in wl_devs of the device that holds the layer's experts when whole, -1 = not a GPU
     int64_t              wl_ubatch = 512;   // the physical batch (whether GPU-wave graphs, and so the pool's tail, can run)
     bool                 wl_by_device = false;   // the list came from --moe-stream-gpu-layers-device (the check line names it)
+    bool                 vram_experts_auto = false; // auto-enabled --moe-stream-vram-experts-file model (silent fallback if absent)
 };
 
 // a slot is empty, has a read in flight, or holds the expert it was loaded with
@@ -328,6 +342,8 @@ struct llama_moe_stream_layer {
     std::vector<int32_t>  slot_expert;    // [n_slots]  expert id, or -1 when empty
     std::vector<uint8_t>  slot_state;     // [n_slots]  llama_moe_stream_slot_state
     std::vector<uint64_t> slot_last_use;  // [n_slots]  LRU stamp
+    std::vector<uint64_t> slot_tailw_gen; // [n_slots]  atomic H2D sequence stamp for page-locked tail-wave copies
+    std::vector<uint64_t> slot_ca_gen;    // [n_slots]  atomic H2D sequence stamp for page-locked copy-ahead copies
     // The readiness table ggml's mul_mat_id polls, one flag per slice of the pool tensor
     // (n_slots real slots, then the n_expert_used all-zero slices which are ready from the start).
     // Plain uint32 because it is written with atomic stores from another thread; the accesses are the
@@ -445,6 +461,7 @@ struct llama_moe_stream_layer {
     // features off: cap = n_slots, share = n_slots, nothing is ever off (the plain layout).
     uint32_t              cap   = 0;
     uint32_t              share = 0;
+    uint32_t              el_self_lent = 0;  // mtx: slots temporarily lent for the engine's own prompt working memory (restored at call end)
     std::vector<uint8_t>  slot_off;       // [cap + n_zero]
     std::vector<int32_t>  el_drop_e;      // experts a give-back dropped (refill candidates; most recent last)
     std::vector<float>    el_drop_v;      // their keep values when dropped
@@ -757,7 +774,8 @@ struct llama_moe_stream_layer {
     std::vector<uint8_t> b0_cls;          // [n_expert_used]
     // A call of this layer left a wait to ggml's mul_mat_id (--moe-stream-overlap), whose time is still in the CPU
     // backend's registry; take_overlap_waits() collects it
-    bool                 ovl_pending = false;
+    bool                 ovl_pending   = false;
+    bool                 in_remap_fill = false;   // active only during remap_needed's fill loop (Belady touched[] valid)
 
     counters & c() { return decode_phase ? dec : pre; }
     const counters & c() const { return decode_phase ? dec : pre; }
@@ -790,9 +808,8 @@ constexpr uint64_t MOE_STREAM_LFU_DECAY = 64;
 
 // what the machine must still have free after the pools are allocated
 constexpr int64_t MOE_STREAM_MIN_AVAIL = 4LL*1024*1024*1024;   // the old fixed margin
-// With elastic RAM, how long after the fill at start (--moe-stream-idle-load 2) it still gives back only for a swap-out or free RAM under
-// the headroom (no early give-back or trim from its rate estimates: the load's own reads and page faults are not another program); the
-// first request ends it sooner
+// With elastic RAM, how long after the fill at start (--moe-stream-idle-load 2) it still answers only a memory-pressure event; then
+// the other programs' memory is noted and followed (the system settles for a moment after the fill). The first request ends it sooner
 constexpr int64_t MOE_STREAM_EL_FILL_SETTLE_US = 10LL*1000*1000;   // 10 s
 // What the pools have to leave for everything else in the process that the model file does not
 // describe: the KV cache, the compute buffers, the ggml context, and the CUDA driver/runtime host
@@ -880,6 +897,9 @@ inline int64_t llama_moe_stream_ne2_bytes(int64_t n_layer_all, int64_t lookahead
     const int64_t rd_cap  = (n_expert_used*4 + 15)/16*16 + (n_embd*4 + 15)/16*16;
     return (b_guess + 63)/64*64 + 64 + n_layer_all*64 + n_layer_all*rd_cap + llama_moe_stream_ps_cap(ps_rows, width, n_embd, n_expert_used);
 }
+
+// Windows: a job memory cap applies (llama-moe-stream.cpp); elsewhere always false
+bool llama_moe_stream_win_job_capped();
 
 inline int64_t llama_moe_stream_record_bytes(int64_t n_moe, int64_t n_layer_all, int64_t E, int64_t k, int64_t words,
                                              int64_t n_io = 8, bool helper = false, int64_t guess_top = 0,
@@ -1188,6 +1208,11 @@ struct llama_moe_stream {
     ggml_backend_t             vf_be = nullptr;       // a second backend instance of the GPU: the uploader's own stream
     ggml_backend_buffer_t      vf_bounce_buf = nullptr;
     uint8_t *                  vf_bounce = nullptr;   // one expert block, pinned (--moe-stream-vram-follow-pinned 1)
+    static constexpr int       VAC_D2H_HALF = 8;      // double-buffered pipelined vacate D2H (8 experts/half = 16 total)
+    ggml_backend_buffer_t      vac_d2h_buf = nullptr;
+    uint8_t *                  vac_d2h_ptr = nullptr;
+    size_t                     vac_d2h_cap = 0;
+    ggml_backend_event_t       vac_d2h_ev[2] = {};
     std::atomic<bool>          vf_in_call{false};     // a call is between set_decode and end_call (the idle line)
     // The tick's wait on the GPU, not on the host. At a tick the engine records vf_ev on the calling context's
     // GPU stream (vf_ctx_be, set by llama-context every call) after the word's graph; every copy INTO a place waits for it (the
@@ -1231,6 +1256,8 @@ struct llama_moe_stream {
     // (mtx held: the I/O threads' settle), and the keep value an expert leaving VRAM has
     void vf_cb_take(vf_job_t & j);
     void cb_claim(llama_moe_stream_layer & B, int32_t v, int32_t e, vf_job_t & j);
+    bool tail_claim_cb_slot(int32_t g, int32_t p, int32_t il, int32_t e, vf_job_t & out_j);
+    int32_t run_vacate_cb_jobs(int32_t g, std::deque<vf_job_t> & cb_jobs);
     bool tail_copy_back(int32_t g, int32_t p, int32_t il, int32_t e);
     void vf_cb_copy(vf_job_t & j, bool async);
     void vf_cb_settle(vf_job_t & j);
@@ -1353,6 +1380,20 @@ struct llama_moe_stream {
     std::vector<int32_t> lend_lent_g;        // per group: the front places vacated for VRAM lending since the last fill (the fills scan them)
     int64_t  n_lend_lends = 0, n_lend_calls = 0, n_lend_fallback = 0, n_lend_grow = 0, n_lend_stepped = 0, lend_lent_max = 0;
     void     lend_vacate(size_t g, int32_t p_lo, int32_t p_hi, int32_t * n_stepped);   // mtx held, VRAM follow drained
+    void     vx_step_aside(size_t g, int32_t p_lo, int32_t p_hi, int32_t * n_stepped); // mtx held, VRAM follow drained: the held experts there leave
+    // The VRAM pool's memory given back to the GPU driver between calls and taken again (p1.vram_release: the pool's buffers
+    // are mapped in chunks, ggml-cuda's releasable buffer). While given back, places [vx_give_lo[g], vx_give_hi[g]) of group g hold
+    // no expert and are no places (owner -4: no fill, tick, lend or padding write touches them) and the whole chunks inside them have
+    // no memory. A call's start takes the memory back first (llama_context), so no graph ever runs over a released chunk
+    ggml_backend_buffer_t (* vx_rel_alloc)(ggml_backend_buffer_type_t, size_t)          = nullptr;
+    size_t                (* vx_rel_release)(ggml_backend_buffer_t, size_t, size_t)     = nullptr;
+    bool                  (* vx_rel_commit)(ggml_backend_buffer_t, size_t, size_t)      = nullptr;
+    std::vector<int32_t> vx_give_lo, vx_give_hi;
+    int64_t  vx_given = 0;            // bytes the driver has back now (mtx)
+    int64_t  n_vx_gives = 0, n_vx_give_stepped = 0;
+    ggml_backend_buffer_t vx_alloc_releasable(ggml_context * ctx, ggml_backend_buffer_type_t buft);   // vx_setup: nullptr = not possible
+    int64_t  vx_give(ggml_backend_dev_t dev, int64_t bytes);   // no lock held, between calls: the bytes given back (0 = none, nothing changed)
+    bool     vx_take();                                        // no lock held, between calls: false = the driver had too little memory yet
     int      vx_empty_layers(int * n_streamed, int * lo, int * hi) const;   // diagnostic (mtx held)
     bool     lm_expert_graph = false;   // llama_context: the graph being built and split is a layer-major expert graph
     int64_t  tail_cap[3] = { 0, 0, 0 };                   // bytes of the target of a gate / up / down copy
@@ -1462,6 +1503,11 @@ struct llama_moe_stream {
     bool     lm_call_pe  = false;   // the call ends a prompt (the call-level prompt-end rule)
     int64_t  lm_call_tok = 0;
     int32_t  lm_cur_il   = -1;      // the layer being computed (lm_layer_begin)
+    // The layer-major prompt call's progress for a client's progress bar (llama_moe_stream_get_prompt_pass): written by llama_context
+    // once per layer group, read from another thread without the lock. lm_pp_layers = 0: no layer-major call runs
+    std::atomic<int32_t> lm_pp_layer  { 0 };   // layers the call's pass has finished
+    std::atomic<int32_t> lm_pp_layers { 0 };   // layers the pass goes through
+    std::atomic<int64_t> lm_pp_tokens { 0 };   // tokens of the call
     bool     lm_test_clobber = false;   // MOE_STREAM_TEST_WIN_CLOBBER=1 (test only): a finished layer's slots overwritten and emptied
     bool     lm_test_reads   = false;   // MOE_STREAM_TEST_LM_READS=1 (test only): the reads per streamed layer of each layer-major call
     std::vector<int64_t> lm_reads0;     // [n_layer] the layer's reads at lm_call_begin (lm_test_reads)
@@ -1534,6 +1580,17 @@ struct llama_moe_stream {
     };
     ca_job_t ca_job;                   // vf_mtx: the one job out
     ggml_backend_event_t ca_ev_c = nullptr, ca_ev_a = nullptr;   // the compute stream -> the uploader, the uploader -> the compute stream
+    static constexpr size_t H2D_EV_RING = 256;
+    ggml_backend_event_t  tailw_ev_ring[H2D_EV_RING] = {};
+    ggml_backend_event_t  ca_ev_ring[H2D_EV_RING]    = {};
+    std::mutex            h2d_ev_mtx;
+    std::atomic<uint64_t> tailw_h2d_seq{0};
+    std::atomic<uint64_t> tailw_h2d_acked{0};
+    std::atomic<uint64_t> ca_h2d_seq{0};
+    std::atomic<uint64_t> ca_h2d_acked{0};
+    void                  wait_slot_h2d_done(const llama_moe_stream_layer & sl, int32_t slot);
+    void                (*unpin_pool_fn)(void *) = nullptr;
+    std::vector<uint8_t>  pool_pinned;
     int32_t  ca_job_il = -1;           // graph thread: the layer the job's places are for
     int32_t  ca_job_w  = 0;            // graph thread: and the wave (one-set mode: the next wave of the same layer, or wave 0)
     int32_t  ca_job_set = 0;           // graph thread: and the set its places are in (the gather's "mine" check)
@@ -1626,6 +1683,39 @@ struct llama_moe_stream {
         return g >= 0 && i < tailw_tg.size() ? tailw_tg[i][(size_t) k] : tailw_t[k];
     }
     void tailw_gather(llama_moe_stream_layer & sl, int32_t * out, int64_t n, int32_t wave);   // the remap op, after its slot ids are final
+
+    // Pinned H2D staging ring + routed-only mask + CPU hybrid tail co-execution
+    static constexpr int  PRING_SLICES = 4;
+    ggml_backend_buffer_t pring_buf    = nullptr;
+    char *                pring_ptr    = nullptr;
+    size_t                pring_cap    = 0;
+    size_t                pring_head   = 0;
+    int                   pring_slice  = 0;
+    ggml_backend_event_t  pring_ev[PRING_SLICES] = {};
+    bool                  pring_ev_rec[PRING_SLICES] = {};
+    int64_t               pring_wraps = 0, pring_bytes = 0;
+    ggml_backend_buffer_t tailw_zero_pin_buf = nullptr;
+    uint8_t *             tailw_zero_pin_ptr = nullptr;
+    size_t                tailw_zero_pin_cap = 0;
+    ggml_backend_buffer_t vf_pring_buf       = nullptr;
+    char *                vf_pring_ptr       = nullptr;
+    size_t                vf_pring_cap       = 0;
+    size_t                vf_pring_head      = 0;
+    int                   vf_pring_slice     = 0;
+    ggml_backend_event_t  vf_pring_ev[PRING_SLICES] = {};
+    bool                  vf_pring_ev_rec[PRING_SLICES] = {};
+    void                  pring_ensure();
+    std::atomic<int>      pring_mode{-1};          // -1 = not decided, 0 = plain copies, 1 = through the staging ring
+    std::mutex            pring_mode_mtx;
+    bool                  pring_use(ggml_backend_t be, char * ring, size_t ring_bytes, const char * src, size_t nbytes);
+    void                  tailw_set_async_staged(ggml_tensor * D, const char * src, size_t dst_off, size_t nbytes);
+    void                  vf_pring_ensure();
+    void                  vf_set_async_staged(ggml_tensor * D, const char * src, size_t dst_off, size_t nbytes);
+
+    std::vector<std::vector<uint8_t>> lm_routed_mask;   // [il][expert]: 1 if routed in lm_phase 1
+    void set_lm_routed_ids(int32_t il, const int32_t * ids_host, int64_t n);
+    void clear_lm_routed_masks() { lm_routed_mask.clear(); }
+
     // Three pieces for --moe-stream-g1-ahead; nothing calls them
     // unless that setting or the test switches below are on
     uint32_t tailw_wave_w = 0;   // (c) the wave width of a tail-wave graph (graph and remap op alike), 0 = the plain width; option A sets the half places
@@ -1666,8 +1756,15 @@ struct llama_moe_stream {
     int64_t n_psplit_borrowed = 0, n_psplit_borrowed_held = 0, n_psplit_returned = 0, n_psplit_calls = 0;
     // Elastic RAM and moving slot shares - src/llama-moe-elastic.cpp
     bool     el_on = false, sh_on = false;
-    int64_t  el_step = (int64_t) 512 << 20, el_growmin = -1;   // el_growmin = take-again (-1 = auto: keep + 1 GiB deadband)
-    bool     el_growmin_set = false;
+    int64_t  el_step = (int64_t) 512 << 20;
+    // The rule: the pools follow the other programs' memory (el_os_others). Nothing is done while it has moved by less than the follow
+    // step from the level the pools' size is matched to; more held by the others = that much given back, less = taken back
+    int64_t  el_follow = 0;                        // opts follow=: the follow step (0 = a fifth of keep-free)
+    int64_t  el_ref_others = INT64_MIN;            // mtx: the other programs' memory the pools' size is matched to (INT64_MIN: not noted yet)
+    int64_t  el_others_seen = INT64_MIN;           // mtx: the other programs' memory at the last look
+    int64_t  el_ram_seen = INT64_MIN;              // mtx: its in-RAM part at the last look (INT64_MIN: the system's number needs none)
+    int64_t  el_ref_ram_d = 0;                     // mtx: the in-RAM part less the number itself when the pools' size was matched to them
+    std::atomic<int64_t> el_others_grown{0};       // the last look's el_others_seen - el_ref_others (the band's upkeep reads it)
     double   el_cool_s = 30.0;                     // opts settle= (cool=): no take-back until nothing needed RAM for this long
     int32_t  el_stall_us = 100000;
     uint32_t el_ceiling = 0;                       // 0 = what all RAM holds
@@ -1697,7 +1794,6 @@ struct llama_moe_stream {
                                                    // off at its end, not during it (the band still frees RAM at any moment)
     int64_t  el_n_held_gives = 0;                  // give-backs put off to such a call's end
     int64_t  el_last_give_us = 0;                  // mtx
-    int64_t  el_last_big_give_us = 0;              // mtx: the last give-back asked of settlefall or more (the trim waits after it)
     int64_t  el_last_change_word = -1000000;       // mtx: the decode word of the last total change (slot shares wait)
     uint32_t el_min_share = 0;                     // mtx: the smallest share (the wave bound)
     uint32_t el_total = 0;                         // mtx: the sum of the shares
@@ -1711,24 +1807,15 @@ struct llama_moe_stream {
     bool     sh_test_log = false;                  // TEST ONLY: MOE_STREAM_TEST_SHARE_LOG (one line per slot shares check)
     bool     el_test_lowskip = false;              // TEST ONLY: MOE_STREAM_TEST_LOWONLY_SKIP (the slot check's failure test)
     int64_t  el_n_low_calls = 0, el_n_low_drop = 0;
-    bool     el_swap_on = true;                    // --moe-stream-elastic-opts swap=0|1: the swap-out signal
-    // Keep-free = p1.ram_margin, take-again = el_growmin; a give-back brings the free RAM to the band's middle
-    // (never more than one step above keep-free: take-again 1000GiB = "never take back" made the middle ~500 GiB)
     int64_t  el_committed() const;                 // mtx: switched-on EMPTY slots' bytes (promised to the next reads, no RAM yet)
     int64_t  el_x_committed() const;               // mtx: the same as elastic RAM's decisions count it (0 in the fake squeeze)
     void     el_serve_in_call();                   // mtx held, a call runs: free what may be freed now (the eviction's rules)
     bool     el_test_free_pinned = false;          // TEST ONLY: MOE_STREAM_TEST_FREE_PINNED (the failure test: a pinned slot in a free)
     bool     el_test_keep_skip = false;            // TEST ONLY: MOE_STREAM_TEST_KEEP_SKIP (the failure test: a take-back past keep-free)
     int64_t  el_n_now_give = 0, el_n_now_slots = 0, el_n_idle_take = 0;   // mtx: frees during a call; take-backs from the thread
-    // Obey the OS - opts fill=0|1, relearn=S, part=SIZE
-    // The rule (the default): free RAM = keep-free; give back only (a) under keep-free or (b) on PSI, in
-    // proportion; swap-outs of idle memory are logged only (or answered by discarding our band, near keep-free)
-    int64_t  el_gap = (int64_t) 512 << 20;         // opts gap=: a give-back brings free RAM to keep + gap (default 512 MiB deadband)
-    bool     el_gap_set = false;
-    int64_t  el_psi_floor = (int64_t) 2 << 30;     // opts psifloor=: a PSI event is a need only with less free (2.0 GiB)
+    int64_t  el_psi_floor = -1;                    // opts psifloor=: a PSI event is a need only with less free (-1 = keep-free)
     // Discardable expert slots
     bool     el_dz_opt = true;                     // opts discard=0|1
-    bool     el_cache_opt = true;                  // opts cache=0|1: old file cache counts as free room (Linux)
     bool     el_dz_ok = false;                     // the OS has them here (the probe; set by el_parse_opts)
     bool     el_dz_on = false;                     // and every pool is fresh (create_pool): the band runs (a give-back takes it last)
     std::atomic<int64_t> el_dz_now{0};             // discardable slots now (changed under mtx; read by el_room before it)
@@ -1742,7 +1829,7 @@ struct llama_moe_stream {
     int64_t  fb_test_commit = 0;                    // TEST ONLY (MOE_STREAM_TEST_COMMIT_FAIL=N): every Nth slot commit fails
     int32_t  fb_test_commit_part = 0;               // TEST ONLY (MOE_STREAM_TEST_COMMIT_FAIL_PART=0|1|2): at which projection
     int64_t  n_fb_commit_released = 0;              // projections committed before a refusal and given back
-    int64_t  dz_n_probe = 0, dz_n_probe_slots = 0, dz_n_hits = 0, dz_n_falls = 0;
+    int64_t  dz_n_probe = 0, dz_n_probe_slots = 0, dz_n_hits = 0;
     // Taking band slots back ahead of use: a guess that names an expert sitting in a band slot queues it here (mtx), a reader takes it back
     // before the layer's remap op reaches it; the remap op's own take-back stays as the fallback
     struct dz_ahead_t { llama_moe_stream_layer * sl; int32_t slot, expert; };
@@ -1752,49 +1839,12 @@ struct llama_moe_stream {
     int64_t  dz_age_used = 0;                      // the age the last upkeep used (in the layer's expert uses; the stats line)
     double   dz_probe_ms_sum = 0.0, dz_probe_ms_max = 0.0, dz_hold_ms_max = 0.0, dz_lock_us_sum = 0.0, dz_unlock_us_sum = 0.0;
     int64_t  el_n_settle_wait = 0;                 // idle looks a take-back waited for the settle rule
-    int64_t  el_others_last = -1;                  // the other programs' memory at the last look (the settle rule)
-    int      el_own_cg = -1;                       // our cgroup holds only this process (1), not (0), not read yet (-1)
-    int64_t  el_os_others();                       // OS layer: MemTotal - MemFree - our own                       // the free RAM at the last look (a fall = an app growing - no take-back)
-    int64_t  el_settle_fall = (int64_t) 64 << 20;  // opts settlefall=: a fall between two looks that counts as "free RAM falling"
-    // Meta's Senpai way (proactive reclaim): the elastic RAM thread trims OTHER programs' old FILE cache in small steps
-    // (memory.reclaim swappiness=0; our own cgroup protected) while the engine is under its ceiling or free RAM under keep-free, and
-    // takes the freed RAM back as slots; it stops at once when a program waits on memory (PSI: the system, the desktop session) and backs
-    // off before trying again
-    bool     el_tr_opt = true;                     // opts trim=0|1
-    bool     el_tr_ok = false;                     // it can run here (el_parse_opts: the cgroup, memory.reclaim, the swappiness= argument)
-    std::string el_tr_why;                         // why not (the start-up line)
-    std::vector<std::string> el_tr_targets;        // where (the first: our cgroup's parent, our cgroup protected)
-    std::string el_tr_guard;                       // our cgroup's memory.min
-    int64_t  el_tr_step0 = (int64_t) 64 << 20;     // opts trimstep=: the first step (and after a stop)
-    int64_t  el_tr_max = (int64_t) 1 << 30;        // opts trimmax=: the largest step (doubling while nobody waits)
-    int64_t  el_tr_psi_us = 1000;                  // opts trimpsi=: memory-stall time between two looks (us, system or session) that stops it
-    double   el_tr_back_s = 10.0, el_tr_back_max_s = 160.0;   // opts trimback= / trimbackmax=: the pause after a stop (doubling)
-    int64_t  el_tr_step = 0, el_tr_next_us = 0, el_tr_sys_last = -1, el_tr_ses_last = -1;
-    double   el_tr_back_now = 0.0;
-    bool     el_tr_after = false;
-    int      el_tr_last_why = -1;                  // TEST ONLY (LOOK_LOG): the last decision's reason                  // the last look trimmed (a stall at this look stops it)
-    int64_t  el_tr_n = 0, el_tr_n_again = 0, el_tr_n_stop = 0, el_tr_bytes = 0, el_tr_got = 0;   // trims, EAGAIN, stops, asked, MemFree gained
-    double   el_tr_cpu_ms = 0.0, el_tr_wall_ms = 0.0, el_tr_wall_max = 0.0;
-    int64_t  el_tr_decide(int64_t now, int64_t x, int64_t memfree, int64_t cgroom, int64_t committed, bool give, int64_t sys_us, int64_t ses_us);   // mtx held
-    int64_t  el_tr_run(int64_t bytes, bool * none_left = nullptr, bool keep_mode = false);   // elastic RAM thread, no lock: one trim; the cache's drop
-    void     el_short(int64_t bytes, int reason, int64_t allowed = -1);   // elastic RAM thread, no lock: a shortfall's order - our empties, old file cache, our filled slots
-    int64_t  el_tr_keep(int64_t bytes, bool parent_ok = false);             // elastic RAM thread, no lock: trim FIRST for keep-free; MemFree gained
-    int64_t  el_tr_n_skip = 0;                     // trim writes that failed on a target (skipped, not fatal)
-    int64_t  el_tr_n_keep = 0, el_tr_keep_bytes = 0, el_tr_keep_short = 0, el_tr_n_inuse = 0;
-    // Elastic RAM discards our band itself while the system swaps other apps out (opts selfdiscard=0|1, selfnear=SIZE)
-    bool     el_sd_opt = true, el_sd_ok = false;
-    int64_t  el_sd_near = (int64_t) 512 << 20;
-    int64_t  el_sd_n = 0, el_sd_slots = 0, el_sd_n_far = 0;
-    double   el_sd_ms = 0.0;
-    bool     el_test_self_discard = false;     // TEST ONLY: MOE_STREAM_TEST_SELF_DISCARD
-    void     el_self_discard(int64_t bytes);   // the elastic RAM thread (the lock per layer in short turns): `bytes` of our band discarded, coldest first
+    int64_t  el_os_others(int64_t * lag, int64_t * in_ram);   // the other programs' memory, in RAM or swap (OS layer: el_read_others_held; the fake squeeze's)
+    void     el_short(int64_t bytes, int reason, int64_t allowed = -1);   // elastic RAM thread, no lock: `bytes` go back - our empty slots first, then our filled ones
     int64_t  el_n_refill_val = 0;                  // idle refills by the decayed value (after the dropped list)
     bool     el_give_empty = false;                // mtx: el_give / el_drop_layer take switched-on EMPTY slots only (empties first)
-    int64_t  el_tr_n_empty = 0, el_tr_empty_bytes = 0;   // keep-free shortfalls met first by switching off our empty slots
-    int64_t  el_tr_kp = 0;                         // the last decision's keep-free part
-    int64_t  el_tr_act_last = -1, el_tr_keep_last_got = 0, el_tr_keep_last_us = 0, el_tr_keep_hold_us = 0;   // the keep-free trim's "old" check   // keep-free trims, their MemFree gained, give-backs after them
-    // The safety net: the engine never gives back below min= (opts min=SIZE; auto: a quarter of the start size
-    // where the trim cannot run, the built-in floor 2k + 4 per layer where it can)
+    // The safety net: the engine never gives back below min= (opts min=SIZE; auto: an eighth of a layer's experts, at most 35 % of the
+    // start size, and never under the built-in floor 2k + 4 per layer)
     int64_t  el_min_opt = -1;                      // -1 = auto
     int32_t  el_min_layer = 0;                     // its floor per streamed layer (el_floor)
     bool     el_test_discard = false, el_test_discard_nolock = false, el_test_unlock_every = false;   // TEST ONLY
@@ -1811,34 +1861,33 @@ struct llama_moe_stream {
     bool     el_dz_touch = true;                                  // an O_DIRECT read into a claimed slot writes its pages first (Linux < 5.17)
     int64_t  el_psi_base = (int64_t) 128 << 20;    // opts psi=: a PSI event's give-back (doubling while the pressure goes on)
     int32_t  el_psi_run = 0; int64_t el_psi_last_us = 0;   // the PSI events in a row (each within 10 s of the last)
-    int64_t  el_n_need_a = 0, el_n_need_pred = 0, el_n_need_psi = 0, el_n_swap_idle = 0;   // mtx: the give-backs by reason; logged swap-outs
-    int64_t  el_target_rule() const { return p1.ram_margin + el_gap; }
+    int64_t  el_n_need_a = 0, el_n_need_psi = 0;   // mtx: the give-backs asked by reason (the other programs took RAM; a pressure event)
+    // Free RAM under keep-free beyond what is planned for, whoever took it (the other programs or this process's own growth) is given back
+    // at the next look, as a file cache shrinks to its free-memory target. A shortage under el_low_min is left alone (keep-free's slack)
+    int64_t  el_low_min = -1;                      // opts lowmin=: the least shortage given back (-1 = an eighth of keep-free, >= one slot)
+    int64_t  el_n_need_low = 0;                    // mtx: give-backs asked because free RAM was under keep-free
+    int64_t  el_low_owed = 0;                      // mtx: what those asked and no take-back has brought back yet: a take-back may start for it
+                                                   // with no release of the other programs (once the room is there and the settle time passed)
+    // Memory running out with every layer at its safety floor: the floor drops to the built-in minimum (2k + 4 per layer) until free RAM
+    // is back over keep-free - slower, but the engine keeps running
+    std::atomic<bool> el_emergency{false};
+    int64_t  el_n_emergency = 0;                   // elastic RAM's thread: the times the floor dropped
     void     el_ask_r(int64_t bytes, int reason, int64_t allowed);   // mtx held: el_ask with its reason (the checks)
-    bool     el_test_give_noreason = false, el_test_give_oversize = false;   // TEST ONLY: the failure tests
+    bool     el_test_give_oversize = false;        // TEST ONLY: the failure test
     bool     el_test_psi_off = false;   // TEST ONLY: MOE_STREAM_TEST_PSI_OFF - the PSI triggers not armed (identity runs)
-    // Events + lightweight quarter-second headroom check (250 ms active/idle; 25 ms while free RAM falls >= fastrate)
+    // Events + a look every quarter second (opts lookmax= / idlelook=; lookmin= while the other programs' memory moves)
     int32_t  el_idle_look_ms = 250;
-    int64_t  el_fast_rate = (int64_t) 128 << 20;   // bytes/s
     int64_t  el_last_call_end_us = 0;              // mtx: the last call's end (idle = no call for 2 s)
     int64_t  el_n_looks_idle = 0;
-    int64_t  el_last_obj_us = 0;                   // mtx: the last need that was no give-back (a PSI need, a fall): a take-back waits el_cool_s
-    std::atomic<int64_t> el_quiet_until_us{0};     // while the fill at start runs and a short settle after it: no give-back or trim from rate estimates
+    int64_t  el_last_obj_us = 0;                   // mtx: the last need (the other programs took RAM, a PSI need): a take-back waits el_cool_s
+    std::atomic<int64_t> el_quiet_until_us{0};     // while the fill at start runs and a short settle after it: only a pressure event is answered
     bool     el_call_known = true;                 // mtx: decode_phase describes the running call (false from el_enter to el_at_call_start)
     void     el_check_wave_need(const char * where) const;   // mtx held: the check - a prompt call's layers keep its wave width
-    int32_t  el_test_fake_swap = 0;                // TEST ONLY: MOE_STREAM_TEST_FAKE_SWAP=N
     bool     el_test_give_one = false;             // TEST ONLY: the failure test
-    int64_t  el_swap_look(int64_t pages, int64_t x);   // mtx held: logged (never answered); returns 0 (the failure test: a step)
     void     el_ask(int64_t bytes);                                               // mtx held: give back (now if idle, else at the call's end)
     int64_t  el_os_avail();                                                       // elastic RAM's MemAvailable (or the fake squeeze's)
-    int64_t  el_os_pswpout();                                                     // elastic RAM's swap-out count (or the fake squeeze's)
-    int64_t  el_os_own();                                                         // this process's resident bytes (or the fake squeeze's)
-    // --moe-stream-elastic-opts pace / drop / lookmin / lookmax / ratewin: the looks paced by the other programs' rate
-    double   el_pace = 2.0;                        // the safety factor on the rate (0 = unpaced: lookmax far, lookmin near)
-    int64_t  el_drop = 0;                          // the most free RAM may fall between two looks (0 = step / 2)
-    int32_t  el_look_min_ms = 25, el_look_max_ms = 250, el_rate_win_ms = 1000;
-    bool     el_test_pace_off = false;             // TEST ONLY: MOE_STREAM_TEST_PACE_OFF (the failure test: unpaced, the check armed)
-    int64_t  el_n_early = 0, el_n_fast_looks = 0;  // early give-backs; looks at the fastest pace
-    double   el_rate_max = 0.0;                    // the fastest other-program rate seen (bytes/s)
+    int32_t  el_look_min_ms = 25, el_look_max_ms = 250;   // opts lookmin= / lookmax=
+    int64_t  el_n_fast_looks = 0;                  // looks at the fastest pace
     // An ask adds only the part still missing (el_ask); every boundary give through el_serve_pending (its check)
     void     el_serve_pending();                   // mtx held, a boundary: give what is pending
     int64_t  el_ask_peak = 0;                      // mtx: the largest single ask since nothing was pending (the check)
@@ -1857,13 +1906,14 @@ struct llama_moe_stream {
     int64_t  el_low_keep() const;                                                 // the slots below the start size every layer keeps
     bool     el_givable_any() const;                                              // mtx: a slot some layer may give back
     void     el_release_slot(llama_moe_stream_layer & sl, int32_t s);             // mtx: its pages back to the system
+    void     el_release_slots_batch(std::vector<std::pair<llama_moe_stream_layer *, int32_t>> & batch);
     int64_t  el_take_steps = 0, el_take_t0_us = 0, el_take_step_us = 0, el_n_trigger = 0;
     std::atomic<int64_t> el_looks{0};
     double   el_thread_cpu_s = 0.0, el_thread_wall_s = 0.0;
     int32_t  el_test_fake_squeeze = 0;                                            // TEST ONLY
     int32_t  el_test_fake_a0 = 0;                                                 // TEST ONLY: the pretend machine's MemAvailable at the first look (MiB)
     bool     el_test_give_ignore = false;                                         // TEST ONLY: the failure test
-    std::atomic<int64_t> el_fk_t0_us{0}, el_fk_swp{0}, el_fk_swapped{0};
+    std::atomic<int64_t> el_fk_t0_us{0}, el_fk_took{0}, el_fk_swapped{0};
     int64_t  el_fk_a0 = 0, el_fk_given0 = 0, el_fk_taken0 = 0;
     bool     el_quiet_drop = false;                // mtx: the low-only drop (counted on its own line, not as an eviction)
     int32_t  el_refill_io = 2;                     // opts refillio=: refill reads in flight at most (behind every other read)
@@ -1895,6 +1945,10 @@ struct llama_moe_stream {
     void     el_start();                           // the first call: the pressure thread
     void     el_stop();
     void     el_loop();                            // the pressure thread
+    bool     slot_is_leased(const llama_moe_stream_layer & sl, int32_t s) const {
+        return sl.keep[s] || sl.vf_mark[s] || (sl.slot_cb[s] & 1) != 0 ||
+               sl.slot_pending[s] != 0 || sl.pl_bound_word[s] >= 0;
+    }
     bool     el_droppable(const llama_moe_stream_layer & sl, int32_t s) const;   // mtx
     int32_t  el_floor(const llama_moe_stream_layer & sl) const;
     int32_t  el_ceil (const llama_moe_stream_layer & sl) const;
@@ -1904,13 +1958,25 @@ struct llama_moe_stream {
     void     el_move_zero(llama_moe_stream_layer & sl, uint32_t zb);              // mtx, boundary: the zero block to [zb, zb + n_zero)
     void     el_lower_zero(llama_moe_stream_layer & sl);                          // mtx, boundary
     int64_t  el_give(int64_t bytes, bool boundary, llama_moe_stream_layer * only);   // mtx
+    int64_t  el_give_finished(int64_t bytes);                                     // mtx, a window pass running (Windows)
     struct el_mem { int64_t room = -1, avail = -1; };                            // read through the OS layer before the lock
     el_mem   el_read_mem();
     void     el_take(int mode, const el_mem & m);                                 // mtx, boundary: 0 a request, 1 a reply's end, 3 idle (elastic RAM thread)
-    int64_t  el_os_memfree();
-    int64_t  el_old_file_cache();   // Linux: file cache the kernel drops without a write (0 elsewhere)
     void     el_at_call_start(bool decode, int32_t n_tok);                        // set_decode
-    void     el_at_call_end(bool complete);                                       // end_call, mtx held
+    void     el_at_call_end(bool complete, const el_mem & end_mem);               // end_call, mtx held
+    std::atomic<bool>    el_ctx_ready{false};                                     // first context's host KV + compute buffers accounted before idle_arm
+    std::atomic<int64_t> el_self_budget{0};                                       // running prompt call's own ephemeral host working memory (bytes)
+    std::atomic<bool>    el_self_lent_any{false};                                 // at least one layer holds el_self_lent > 0
+    int64_t  el_n_ctx_trim = 0, el_ctx_trim_slots = 0;                            // EMPTY slots switched off for unbudgeted host KV/compute before fill
+    int64_t  el_n_self_lend = 0, el_n_self_restore = 0, el_self_lent_slots = 0;   // prompt working-memory lends & immediate restores (0 settle freeze)
+    void     el_note_ctx_host(int64_t kv_host, int64_t compute_host);             // llama_context, before idle_arm
+    void     el_self_call_start(int64_t need, const el_mem & m);                  // mtx held, boundary: lend for prompt working memory without cooldown
+    void     el_self_release(const el_mem & m);                                   // mtx held, boundary: restore self-lent slots right after ~lm_reset_t
+    void     el_add_self_budget(int64_t extra_bytes) {
+        if (extra_bytes > 0) {
+            el_self_budget.fetch_add(extra_bytes, std::memory_order_relaxed);
+        }
+    }
     void     el_at_layer(llama_moe_stream_layer & sl, bool decode, int32_t wave, int64_t n_tok);   // remap_needed, mtx: a prompt's give-back
     void     el_finish_prompt_gives();                                            // mtx, boundary
     void     el_reply_end();                                                      // API: llama_moe_stream_idle
@@ -1922,6 +1988,7 @@ struct llama_moe_stream {
     uint32_t rg_off_max   = 0;
     uint32_t rest_share() const { return n_slots - rg_off - np_off; }   // a layer's share at rest (the window's home size)
     void     rg_call_start(bool decode, int32_t n_tok);   // set_decode, after the window's call start
+    int64_t  ram_lend(int64_t bytes);                     // API (llama_moe_stream_ram_lend), no lock held, between calls
     // --moe-stream-nonpool-measured 1: the memory outside the pools from the run's own needs; a record next to the sidecar, one line per key
     bool        np_started = false;        // the first context's np_start ran
     std::string np_key, np_sidecar;        // the record's key; the sidecar's path
@@ -1932,6 +1999,13 @@ struct llama_moe_stream {
     uint32_t    np_off = 0;                // slots per layer switched off at the start check (never taken back)
     bool        np_pinned = false;         // --moe-stream-slots N: the check reports, it gives nothing back
     void        np_start(int64_t kv_host, int64_t compute_host);   // llama_context, after the first reserve
+    int64_t     start_give_back(int64_t bytes);                    // slots switched off before any is filled (np_start, cap_settle)
+    int64_t     cap_margin_b = 0;                                  // the plan's margin under a process memory cap
+    bool        cap_settled  = false;
+    bool        cap_pinned   = false;                              // --moe-stream-slots N: the check gives nothing back
+    uint32_t    cap_off      = 0;                                  // slots per layer cap_settle gave back
+    bool        cap_settle_due() const;                            // llama_context: fixed pools under a process memory cap, not checked yet
+    void        cap_settle();                                      // llama_context, before the start fill: the pools get what the cap really has left
     void        np_call_start(bool decode);                        // set_decode
     int64_t     np_pool_ram();                                     // the pools' pages that hold RAM
     void        np_print() const;
@@ -2926,6 +3000,12 @@ struct llama_moe_stream {
     std::deque<llama_moe_stream_job> q_idle;   // idle-time loads, taken only when nothing else waits
     std::deque<llama_moe_stream_job> q_refill; // elastic RAM's refill reads: after every needed and guessed read, el_refill_io at a time
     std::vector<std::thread>    io_threads;
+    std::vector<std::unique_ptr<llama_file>> io_files;
+    int io_fd(int ith) const {
+        return ith >= 0 && (size_t) ith < io_files.size() && io_files[(size_t) ith]
+            ? io_files[(size_t) ith]->file_id()
+            : file.file_id();
+    }
     bool                        io_stop = false;
     int32_t                     n_inflight = 0;      // reads in flight right now
     // Measured: a needed read takes 0.76 ms on an idle drive and ~4.7 ms with
@@ -2941,6 +3021,10 @@ struct llama_moe_stream {
     std::vector<float>          p1_decay_tbl;          // 2^(-d/evict_halflife) for a distance of d decode words
     float p1_decay(int64_t d) const {                  // 0 past the table (64 half-lives)
         return d <= 0 ? 1.0f : d < (int64_t) p1_decay_tbl.size() ? p1_decay_tbl[(size_t) d] : 0.0f;
+    }
+    std::vector<float>          pe_decay_tbl;          // 2^(-d/prompt_end_halflife) precomputed to avoid subnormal exp2 traps
+    float pe_decay(int64_t d) const {
+        return d <= 0 ? 1.0f : d < (int64_t) pe_decay_tbl.size() ? pe_decay_tbl[(size_t) d] : 0.0f;
     }
     // The chance table (--moe-stream-chance-model): the chance that a
     // guess candidate is picked by its layer, by lead, rank, sigmoid score bin and band of layers
@@ -3091,11 +3175,20 @@ struct llama_moe_stream {
     bool    win_test_compact = false;
     bool    win_log = false;               // MOE_STREAM_TEST_WINDOW_LOG=1 (test only)      // MOE_STREAM_TEST_WINDOW_COMPACT=1 (test only): compact at a pass's end without a GPU
     int64_t n_win_relocated = 0, n_win_compact_left = 0;
-    void    win_relocate(llama_moe_stream_layer & sl, int32_t h, int32_t l);
+    // copies / rel given: a copy (no page move) is queued with its old slot's release, for win_compact to run on several threads
+    void    win_relocate(llama_moe_stream_layer & sl, int32_t h, int32_t l,
+                         std::vector<std::tuple<uint8_t *, const uint8_t *, size_t>> * copies = nullptr,
+                         std::vector<std::pair<llama_moe_stream_layer *, int32_t>> * rel = nullptr);
     void    win_compact(llama_moe_stream_layer & sl);
     bool    win_keep_take = false;         // MOE_STREAM_TEST_WINDOW_KEEP_TAKE=1 (test only): the last layers' read-ahead may take kept experts
     bool    win_refill_on = false;         // MOE_STREAM_TEST_WINDOW_REFILL=1 (test only): read back evicted kept experts after a call
     bool    win_need_compact = false;      // the end's compaction is needed (a one-wave GPU offload, or GPU waves without tail waves)
+    // Elastic RAM counts and gives a layer's slots by their place (below / above its start size). A window pass leaves the experts
+    // where they landed; they are put back in order only when elastic RAM is about to change a share (el_tidy), not at every pass's end
+    bool    el_untidy = false;             // mtx: a window pass left some layer out of order
+    void    el_tidy();                     // mtx held, a boundary: every layer back in order (win_compact) when el_untidy
+    int64_t el_n_tidy = 0;                 // times the layers were put back in order
+    double  el_tidy_ms = 0.0;
     int64_t n_win_compact_short = 0;
     int64_t n_win_short_why[7] = {}, n_win_short_ready = 0, n_win_short_rwhy[8] = {}, n_win_incomplete = 0;
     int64_t n_win_stale_bound = 0;
@@ -3106,6 +3199,9 @@ struct llama_moe_stream {
     bool    win_host_call = false;
     bool    win_test_no_takeback = false, win_test_end_off = false;
     int32_t win_test_short = 0;            // MOE_STREAM_TEST_WINDOW_SHORT=N (test only): a starting layer gives its room away down to N slots   // MOE_STREAM_TEST_WINDOW_END_OFF=1 (test only): see win_close  // MOE_STREAM_TEST_WINDOW_NO_TAKEBACK=1 (test only): no room taken back at a layer's start
+    int32_t win_test_ask_at = -1;          // TEST ONLY (MOE_STREAM_TEST_WINDOW_ASK=L:N): at a pass's L-th streamed layer elastic RAM is asked for N slots
+    int32_t win_test_ask_n  = 0;
+    int64_t win_test_ask_call = -1;
     int64_t win_over = 0, n_win_over = 0, n_win_cover = 0, n_win_call_fix = 0;
     bool    win_call(int64_t n_tok) const;                                                      // is a prompt call of n_tok a window call
     void    win_call_start(bool decode, int32_t n_tok);                                         // set_decode
@@ -3120,7 +3216,8 @@ struct llama_moe_stream {
     void    win_close(bool complete);                                                           // mtx held: the pass is over
     void    win_drain(llama_moe_stream_layer * only, const std::vector<uint8_t> * keep_e);      // mtx held: queued window reads back
     int64_t win_take(llama_moe_stream_layer & sl, int64_t need, bool borrow, bool keep_take);
-    bool    win_move_room(llama_moe_stream_layer & a_sl, int32_t a, llama_moe_stream_layer & t_sl);
+    bool    win_move_room(llama_moe_stream_layer & a_sl, int32_t a, llama_moe_stream_layer & t_sl,
+                          std::vector<std::pair<llama_moe_stream_layer *, int32_t>> * defer_rel = nullptr);
     bool    win_commit_slot(llama_moe_stream_layer & sl, int32_t s);
     bool    win_commit_range(llama_moe_stream_layer & sl, uint32_t a, uint32_t b);
     bool    win_was_decommitted(const llama_moe_stream_layer & sl, int32_t s) const;

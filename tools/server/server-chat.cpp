@@ -83,10 +83,17 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                         if (!input_item.contains("image_url")) {
                             throw std::invalid_argument("'image_url' is required");
                         }
+                        json img_obj = {
+                            {"url", input_item.at("image_url")}
+                        };
+                        if (input_item.contains("detail") && !input_item.at("detail").is_null()) {
+                            img_obj["detail"] = input_item.at("detail");
+                        }
+                        if (input_item.contains("max_tokens") && !input_item.at("max_tokens").is_null()) {
+                            img_obj["max_tokens"] = input_item.at("max_tokens");
+                        }
                         chatcmpl_content.push_back({
-                            {"image_url", json {
-                                {"url", input_item.at("image_url")}
-                            }},
+                            {"image_url", std::move(img_obj)},
                             {"type", "image_url"},
                         });
                     } else if (type == "input_file") {
@@ -216,10 +223,17 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                             if (!chatcmpl_output.contains("image_url")) {
                                 throw std::invalid_argument("'image_url' is required");
                             }
-                            chatcmpl_output["type"] = "image_url";
-                            chatcmpl_output["image_url"] = json {
+                            json img_obj = {
                                 {"url", chatcmpl_output.at("image_url")}
                             };
+                            if (chatcmpl_output.contains("detail") && !chatcmpl_output.at("detail").is_null()) {
+                                img_obj["detail"] = chatcmpl_output.at("detail");
+                            }
+                            if (chatcmpl_output.contains("max_tokens") && !chatcmpl_output.at("max_tokens").is_null()) {
+                                img_obj["max_tokens"] = chatcmpl_output.at("max_tokens");
+                            }
+                            chatcmpl_output["type"] = "image_url";
+                            chatcmpl_output["image_url"] = std::move(img_obj);
                         }
                     }
                     chatcmpl_messages.push_back(json {

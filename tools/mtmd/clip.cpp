@@ -169,6 +169,17 @@ struct clip_ctx {
 
     // for measuring memory usage
     bool no_alloc = false;
+    // weights on demand: no backend and no weights until clip_load_weights(); the file and the
+    // tensors' offsets in it are kept for that load
+    bool weights_on_demand = false;
+    bool reserve_failed    = false; // the last compute buffer reserve could not allocate
+    std::string fname;
+    std::vector<std::pair<ggml_tensor *, size_t>> weights_src; // a tensor of ctx_data, its offset in the file
+    bool use_gpu = false;
+    ggml_backend_dev_t device = nullptr;
+    clip_flash_attn_type flash_attn_type_init = CLIP_FLASH_ATTN_TYPE_AUTO;
+    ggml_backend_sched_eval_callback cb_eval = nullptr;
+    void * cb_eval_user_data = nullptr;
     std::map<ggml_backend_dev_t, size_t> mem_usage;
     std::map<ggml_backend_dev_t, size_t> mem_compute;
 
@@ -179,18 +190,41 @@ struct clip_ctx {
     uint32_t rng_seed = UINT32_MAX;
 
     clip_ctx(clip_context_params & ctx_params) {
-        flash_attn_type = ctx_params.flash_attn_type;
-        no_alloc = ctx_params.no_alloc;
+        flash_attn_type   = ctx_params.flash_attn_type;
+        flash_attn_type_init = ctx_params.flash_attn_type;
+        no_alloc          = ctx_params.no_alloc;
+        weights_on_demand = ctx_params.weights_on_demand;
+        use_gpu           = ctx_params.use_gpu;
+        device            = ctx_params.device;
+        cb_eval           = ctx_params.cb_eval;
+        cb_eval_user_data = ctx_params.cb_eval_user_data;
+
+        if (ctx_params.image_min_tokens > 0) {
+            model.hparams.custom_image_min_tokens = ctx_params.image_min_tokens;
+        }
+        if (ctx_params.image_max_tokens > 0) {
+            model.hparams.custom_image_max_tokens = ctx_params.image_max_tokens;
+        }
+
+        debug_output_embeddings = std::getenv("MTMD_DEBUG_EMBEDDINGS") != nullptr;
+
+        if (!weights_on_demand) {
+            init_backends(use_gpu);
+        }
+    }
+
+    // the CPU backend, the accelerator's (when use_gpu) and the scheduler over them
+    void init_backends(bool with_gpu) {
         backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
         if (!backend_cpu) {
             throw std::runtime_error("failed to initialize CPU backend");
         }
-        if (ctx_params.use_gpu) {
-            if (ctx_params.device != nullptr) {
-                backend = ggml_backend_dev_init(ctx_params.device, nullptr);
+        if (with_gpu) {
+            if (device != nullptr) {
+                backend = ggml_backend_dev_init(device, nullptr);
                 if (!backend) {
                     throw std::runtime_error(string_format("%s: failed to initialize \"%s\" backend\n",
-                                                           __func__, ggml_backend_dev_name(ctx_params.device)));
+                                                           __func__, ggml_backend_dev_name(device)));
                 }
             } else {
                 backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
@@ -207,13 +241,6 @@ struct clip_ctx {
             LOG_INF("%s: CLIP using CPU backend\n", __func__);
         }
 
-        if (ctx_params.image_min_tokens > 0) {
-            model.hparams.custom_image_min_tokens = ctx_params.image_min_tokens;
-        }
-        if (ctx_params.image_max_tokens > 0) {
-            model.hparams.custom_image_max_tokens = ctx_params.image_max_tokens;
-        }
-
         backend_ptrs.push_back(backend_cpu);
         backend_buft.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
 
@@ -221,18 +248,32 @@ struct clip_ctx {
             ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), 8192, false, true)
         );
 
-        if (ctx_params.cb_eval != nullptr) {
-            ggml_backend_sched_set_eval_callback(sched.get(), ctx_params.cb_eval, ctx_params.cb_eval_user_data);
+        if (cb_eval != nullptr) {
+            ggml_backend_sched_set_eval_callback(sched.get(), cb_eval, cb_eval_user_data);
         }
+    }
 
-        debug_output_embeddings = std::getenv("MTMD_DEBUG_EMBEDDINGS") != nullptr;
+    // the weights, the compute buffers and the backends (a backend's own memory pool goes with it)
+    void free_backends() {
+        sched.reset();
+        buf.reset();
+        backend_ptrs.clear();
+        backend_buft.clear();
+        if (backend && backend != backend_cpu) {
+            ggml_backend_free(backend);
+        }
+        if (backend_cpu) {
+            ggml_backend_free(backend_cpu);
+        }
+        backend         = nullptr;
+        backend_cpu     = nullptr;
+        is_allocated    = false;
+        flash_attn_type = flash_attn_type_init;
+        mem_compute.clear();
     }
 
     ~clip_ctx() {
-        ggml_backend_free(backend);
-        if (backend != backend_cpu) {
-            ggml_backend_free(backend_cpu);
-        }
+        free_backends();
     }
 
     // this function is added so that we don't change too much of the existing code
@@ -2211,7 +2252,9 @@ struct clip_model_loader {
                 loaded_tensor_names.insert(name);
                 cur = data_tensor;
                 // add to weight memory counter
-                ctx_clip.mem_usage[ggml_backend_get_device(ctx_clip.backend)] += ggml_nbytes(cur);
+                if (ctx_clip.backend) {
+                    ctx_clip.mem_usage[ggml_backend_get_device(ctx_clip.backend)] += ggml_nbytes(cur);
+                }
             }
             return cur;
         };
@@ -3655,63 +3698,84 @@ struct clip_model_loader {
                 GGML_ASSERT(false && "unknown projector type");
         }
 
-        // load data
+        // the weights' source, kept for a load on demand
         {
-            std::vector<uint8_t> read_buf;
-
-            // start loading event
-            if (progress_callback){
-                progress_callback(0.0, progress_callback_user_data);
-            }
-
-            // compute total tensor data size for progress reporting
-            size_t total_data_size = 0;
             for (auto & t : tensors_to_load) {
-                total_data_size += ggml_nbytes(t);
+                ggml_tensor * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), t->name);
+                GGML_ASSERT(cur && "tensor not found in ctx_data");
+                auto it_off = tensor_offset.find(t->name);
+                GGML_ASSERT(it_off != tensor_offset.end() && "no offset for tensor");
+                ctx_clip.weights_src.emplace_back(cur, it_off->second);
             }
+            ctx_clip.fname = fname;
+        }
+        fin.close();
 
-            // alloc memory and offload data
-            ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
-            ctx_clip.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft));
-            ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            // read the weight from file
-            if (!ctx_clip.no_alloc) {
-                size_t data_loaded = 0;
-                for (auto & t : tensors_to_load) {
-                    ggml_tensor * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), t->name);
-                    GGML_ASSERT(cur && "tensor not found in ctx_data");
-                    auto it_off = tensor_offset.find(t->name);
-                    GGML_ASSERT(it_off != tensor_offset.end() && "no offset for tensor");
-                    const size_t offset = it_off->second;
-                    fin.seekg(offset, std::ios::beg);
-                    if (!fin) {
-                        throw std::runtime_error(string_format("%s: failed to seek for tensor %s\n", __func__, t->name));
-                    }
-                    size_t num_bytes = ggml_nbytes(cur);
-                    if (ggml_backend_buft_is_host(buft)) {
-                        // for the CPU and Metal backend, we can read directly into the tensor
-                        fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
-                    } else {
-                        // read into a temporary buffer first, then copy to device memory
-                        read_buf.resize(num_bytes);
-                        fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
-                        ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
-                    }
-                    data_loaded += num_bytes;
-                    if (progress_callback && total_data_size > 0) {
-                        const float progress = (float)data_loaded / (float)total_data_size;
-                        if (!progress_callback(progress, progress_callback_user_data)) {
-                            throw std::runtime_error(string_format("%s: model loading cancelled by progress_callback\n", __func__));
-                        }
-                    }
-                }
-                LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
-            } else {
-                LOG_DBG("%s: no_alloc is set, skipping tensor data loading (%zu tensors)\n", __func__, tensors_to_load.size());
-            }
-            fin.close();
+        if (!ctx_clip.weights_on_demand) {
+            load_data(ctx_clip, progress_callback, progress_callback_user_data);
+        }
+    }
+
+    // allocates the weights on ctx_clip.backend and reads them from the model file
+    static void load_data(clip_ctx & ctx_clip, mtmd_progress_callback progress_callback, void * progress_callback_user_data) {
+        auto fin = open_ifstream_binary(ctx_clip.fname);
+        if (!fin) {
+            throw std::runtime_error(string_format("%s: failed to open %s\n", __func__, ctx_clip.fname.c_str()));
+        }
+        std::vector<uint8_t> read_buf;
+
+        // start loading event
+        if (progress_callback){
+            progress_callback(0.0, progress_callback_user_data);
         }
 
+        // compute total tensor data size for progress reporting
+        size_t total_data_size = 0;
+        for (auto & [t, offset] : ctx_clip.weights_src) {
+            total_data_size += ggml_nbytes(t);
+        }
+
+        // alloc memory and offload data
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
+        ctx_clip.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft));
+        if (!ctx_clip.buf) {
+            throw std::runtime_error(string_format("%s: failed to allocate %.2f MiB for the weights on %s\n", __func__,
+                                                   total_data_size / (1024.0 * 1024.0), ggml_backend_buft_name(buft)));
+        }
+        ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        // read the weight from file
+        if (!ctx_clip.no_alloc) {
+            size_t data_loaded = 0;
+            for (auto & [cur, offset] : ctx_clip.weights_src) {
+                fin.seekg(offset, std::ios::beg);
+                if (!fin) {
+                    throw std::runtime_error(string_format("%s: failed to seek for tensor %s\n", __func__, cur->name));
+                }
+                size_t num_bytes = ggml_nbytes(cur);
+                if (ggml_backend_buft_is_host(buft)) {
+                    // for the CPU and Metal backend, we can read directly into the tensor
+                    fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
+                } else {
+                    // read into a temporary buffer first, then copy to device memory
+                    read_buf.resize(num_bytes);
+                    fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
+                    ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
+                }
+                if (!fin) {
+                    throw std::runtime_error(string_format("%s: failed to read tensor %s\n", __func__, cur->name));
+                }
+                data_loaded += num_bytes;
+                if (progress_callback && total_data_size > 0) {
+                    const float progress = (float)data_loaded / (float)total_data_size;
+                    if (!progress_callback(progress, progress_callback_user_data)) {
+                        throw std::runtime_error(string_format("%s: model loading cancelled by progress_callback\n", __func__));
+                    }
+                }
+            }
+            LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, ctx_clip.weights_src.size(), ctx_clip.fname.c_str());
+        } else {
+            LOG_DBG("%s: no_alloc is set, skipping tensor data loading (%zu tensors)\n", __func__, ctx_clip.weights_src.size());
+        }
     }
 
     struct support_info_op {
@@ -3836,7 +3900,7 @@ struct clip_model_loader {
     // only initialize backend buffers, but do not allocate them yet
     static support_info_graph reserve_compute_meta(clip_ctx & ctx_clip, const clip_image_f32_batch & batch) {
         ggml_cgraph * gf = clip_get_graph_builder(&ctx_clip, batch)->build();
-        ggml_backend_sched_reserve(ctx_clip.sched.get(), gf);
+        ctx_clip.reserve_failed = !ggml_backend_sched_reserve(ctx_clip.sched.get(), gf);
 
         ctx_clip.mem_compute.clear();
         for (size_t i = 0; i < ctx_clip.backend_ptrs.size(); ++i) {
@@ -4045,7 +4109,7 @@ struct clip_init_result clip_init(const char * fname, struct clip_context_params
             loader.load_hparams(ctx_vision->model, CLIP_MODALITY_VISION);
             loader.load_tensors(*ctx_vision);
             loader.init_ctx(*ctx_vision);
-            if (ctx_params.warmup) {
+            if (ctx_params.warmup && !ctx_params.weights_on_demand) {
                 loader.warmup(*ctx_vision);
             }
 
@@ -4059,7 +4123,7 @@ struct clip_init_result clip_init(const char * fname, struct clip_context_params
             loader.load_hparams(ctx_audio->model, CLIP_MODALITY_AUDIO);
             loader.load_tensors(*ctx_audio);
             loader.init_ctx(*ctx_audio);
-            if (ctx_params.warmup) {
+            if (ctx_params.warmup && !ctx_params.weights_on_demand) {
                 loader.warmup(*ctx_audio);
             }
         }
@@ -4103,6 +4167,45 @@ int clip_get_image_max_tokens(const clip_ctx * ctx) {
     }
     const int patch_area = hparams.patch_size * hparams.patch_size * hparams.n_merge * hparams.n_merge;
     return hparams.image_max_pixels / patch_area;
+}
+
+bool clip_load_weights(clip_ctx * ctx, bool use_gpu) {
+    if (ctx == nullptr || ctx->buf) {
+        return ctx != nullptr;
+    }
+    try {
+        ctx->init_backends(use_gpu && ctx->use_gpu);
+        clip_model_loader::load_data(*ctx, nullptr, nullptr);
+        if (ctx->model.modality != CLIP_MODALITY_GEN_AUDIO) {
+            // the compute buffers are allocated now, so a load that does not fit fails here and not in the encode
+            clip_model_loader::warmup(*ctx);
+            if (ctx->reserve_failed) {
+                throw std::runtime_error("failed to allocate the compute buffers");
+            }
+        }
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: failed to load the weights of '%s': %s\n", __func__, ctx->fname.c_str(), e.what());
+        clip_free_weights(ctx);
+        return false;
+    }
+    return true;
+}
+
+void clip_free_weights(clip_ctx * ctx) {
+    if (ctx == nullptr) {
+        return;
+    }
+    ctx->free_backends();
+    // the tensors keep their shapes for the tokenizer; a later load allocates them again
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx->ctx_data.get()); t != nullptr; t = ggml_get_next_tensor(ctx->ctx_data.get(), t)) {
+        t->data   = nullptr;
+        t->buffer = nullptr;
+        t->extra  = nullptr;
+    }
+}
+
+bool clip_weights_loaded(const clip_ctx * ctx) {
+    return ctx != nullptr && ctx->buf != nullptr;
 }
 
 void clip_free(clip_ctx * ctx) {
@@ -4509,6 +4612,11 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
     // [QWEN_VIDEO] for video models, the batch dimension is used as temporal dimension for merged frames
     if (!ctx->support_batch && n_batch_cur > clip_model_n_temporal_merge(ctx)) {
         LOG_ERR("%s: batch size %d exceeds maximum supported batch/temporal-merge size %d\n", __func__, n_batch_cur, clip_model_n_temporal_merge(ctx));
+        return false;
+    }
+
+    if (ctx->backend == nullptr) {
+        LOG_ERR("%s: the encoder's weights are not loaded (weights on demand: clip_load_weights first)\n", __func__);
         return false;
     }
 

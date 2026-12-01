@@ -34,6 +34,10 @@ struct mtmd_image_preprocessor {
 
     virtual ~mtmd_image_preprocessor() = default;
     virtual mtmd_image_preproc_out preprocess(const clip_image_u8 & img) const = 0;
+    virtual mtmd_image_preproc_out preprocess(const clip_image_u8 & img, int32_t max_tokens_override) const {
+        GGML_UNUSED(max_tokens_override);
+        return preprocess(img);
+    }
 };
 
 /**
@@ -120,8 +124,9 @@ struct mtmd_image_preprocessor_fixed_size : mtmd_image_preprocessor {
 // this is used by models with native support for dynamic image size, for example: Qwen-VL, Pixtral, Kimi-VL, etc
 struct mtmd_image_preprocessor_dyn_size : mtmd_image_preprocessor {
     mtmd_image_preprocessor_dyn_size(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}
-    static clip_image_size get_target_size(const clip_hparams & hparams, const clip_image_size & original_size);
+    static clip_image_size get_target_size(const clip_hparams & hparams, const clip_image_size & original_size, int32_t max_tokens_override = -1);
     mtmd_image_preproc_out preprocess(const clip_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess(const clip_image_u8 & img, int32_t max_tokens_override) const override;
 };
 
 // similar to mtmd_image_preprocessor_dyn_size, but resize the image to have longest edge equal to hparams.image_longest_edge, while preserving aspect ratio

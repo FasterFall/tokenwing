@@ -624,6 +624,8 @@ static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t li
 // A reserved address range standing for a whole file: its pages are committed and filled by unbuffered reads ahead of use
 // (llama_prefetch) or on first touch (a vectored exception handler). It serves the lazy tables like a file mapping, but the
 // file has no mapped view, so NTFS keeps sending the stream's unbuffered reads of the same file to the drive in parallel.
+// Rows not read by the last words are offered to the system (OfferVirtualMemory), as a mapping's pages sit in the file cache: the
+// system takes those pages back by itself when memory runs short, and a row needed again is reclaimed, or read again if it was taken.
 struct llama_win_read_region {
     static constexpr size_t PAGE   = 4096;
     // filled bytes kept (1 GiB); the next prefetch over it drops them all first. LLAMA_WIN_LAZY_BUDGET_MIB=N (test only) sets it
@@ -631,14 +633,24 @@ struct llama_win_read_region {
         static const size_t b = getenv("LLAMA_WIN_LAZY_BUDGET_MIB") ? (size_t) atoll(getenv("LLAMA_WIN_LAZY_BUDGET_MIB")) << 20 : 1ull << 30;
         return b;
     }
+    // filled pages kept in use before the older ones are offered (64 MiB: the rows of the last words stay at hand)
+    static constexpr size_t HOT = (size_t) 64 << 20;
+
+    // Windows 8.1+ (kernelbase); off when not there (the pages then stay committed until the budget drops them)
+    using fn_offer_t   = DWORD (WINAPI *)(PVOID, SIZE_T, DWORD);
+    using fn_reclaim_t = DWORD (WINAPI *)(const void *, SIZE_T);
+    static fn_offer_t   offer_fn;
+    static fn_reclaim_t reclaim_fn;
 
     char *  base = nullptr;
     size_t  size = 0;
     HANDLE  h    = INVALID_HANDLE_VALUE;   // a duplicate of the loader's unbuffered, overlapped handle: it outlives the loader
     std::mutex mu;                         // guards everything below
-    std::vector<uint8_t> filled;           // per page
+    std::vector<uint8_t> filled;           // per page: 0 not filled, 1 filled, 2 offered to the system (filled, may be taken)
     std::vector<std::pair<size_t, size_t>> runs_filled;   // [first page, n pages)
-    size_t  filled_bytes = 0;
+    std::vector<std::pair<size_t, size_t>> runs_hot;      // runs read or reclaimed since the last offer, [first page, end page)
+    size_t  filled_bytes = 0, hot_bytes = 0;
+    size_t  n_offered = 0, n_reclaimed = 0, n_taken = 0;   // pages, for the line at exit
     size_t  n_reads = 0, read_bytes = 0;   // for the line at exit
     HANDLE  evs[64] = {};
 
@@ -696,15 +708,74 @@ struct llama_win_read_region {
 
     void check_locked(const std::vector<std::pair<size_t, size_t>> & runs);
 
+    // the offered pages of these [first, last) page runs back in use; pages the system took read 0 and are read again by fill_locked; mu held
+    void reclaim_locked(const std::vector<std::pair<size_t, size_t>> & runs) {
+        for (const auto & [a, b] : runs) {
+            for (size_t p = a; p < b;) {
+                if (filled[p] != 2) { p++; continue; }
+                size_t e = p;
+                while (e < b && filled[e] == 2) { e++; }
+                DWORD rc = reclaim_fn ? reclaim_fn(base + p*PAGE, (e - p)*PAGE) : ERROR_BUSY;
+                if (rc != ERROR_SUCCESS && rc != ERROR_BUSY) {
+                    // a failed reclaim (ERROR_INVALID_PARAMETER for a range not wholly offered) leaves the pages offered, which
+                    // faults on touch and refuses a read into them: decommitted, they are committed fresh and read again as if taken
+                    VirtualFree(base + p*PAGE, (e - p)*PAGE, MEM_DECOMMIT);
+                    rc = ERROR_BUSY;
+                }
+                std::fill(filled.begin() + p, filled.begin() + e, rc == ERROR_SUCCESS ? 1 : 0);   // ERROR_BUSY: taken, to be read again
+                (rc == ERROR_SUCCESS ? n_reclaimed : n_taken) += e - p;
+                p = e;
+            }
+        }
+    }
+
+    // after these runs were filled: once more than HOT is in use, the pages read for earlier words are offered to the system; mu held
+    void offer_old_locked(const std::vector<std::pair<size_t, size_t>> & runs) {
+        for (const auto & [a, b] : runs) {
+            runs_hot.emplace_back(a, b);
+            hot_bytes += (b - a)*PAGE;
+        }
+        if (hot_bytes <= HOT || !offer_fn) {
+            return;
+        }
+        for (const auto & [a, b] : runs) {   // (the pages the current runs cover stay in use)
+            for (size_t p = a; p < b; p++) { filled[p] = filled[p] == 1 ? 3 : filled[p]; }   // 3: in use now, kept
+        }
+        for (const auto & [a, b] : runs_hot) {
+            for (size_t p = a; p < b;) {
+                if (filled[p] != 1) { p++; continue; }
+                size_t e = p;
+                while (e < b && filled[e] == 1) { e++; }
+                if (offer_fn(base + p*PAGE, (e - p)*PAGE, 1 /* VmOfferPriorityVeryLow */) == ERROR_SUCCESS) {
+                    std::fill(filled.begin() + p, filled.begin() + e, 2);
+                    n_offered += e - p;
+                }
+                p = e;
+            }
+        }
+        runs_hot.clear();
+        hot_bytes = 0;
+        for (const auto & [a, b] : runs) {
+            for (size_t p = a; p < b; p++) { filled[p] = filled[p] == 3 ? 1 : filled[p]; }
+            runs_hot.emplace_back(a, b);
+            hot_bytes += (b - a)*PAGE;
+        }
+    }
+
     void drop_all_locked() {
         for (const auto & [p0, np] : runs_filled) {
             VirtualFree(base + p0*PAGE, np*PAGE, MEM_DECOMMIT);
             std::fill(filled.begin() + p0, filled.begin() + p0 + np, 0);
         }
         runs_filled.clear();
+        runs_hot.clear();
         filled_bytes = 0;
+        hot_bytes    = 0;
     }
 };
+
+llama_win_read_region::fn_offer_t   llama_win_read_region::offer_fn   = nullptr;
+llama_win_read_region::fn_reclaim_t llama_win_read_region::reclaim_fn = nullptr;
 
 static std::mutex                           g_win_regions_mu;   // taken before a region's own mutex
 static std::vector<llama_win_read_region *> g_win_regions;
@@ -720,6 +791,7 @@ static LONG CALLBACK llama_win_read_region_veh(EXCEPTION_POINTERS * e) {
         if (a >= r->base && a < r->base + r->size) {
             std::lock_guard<std::mutex> lr(r->mu);
             const size_t p = (size_t) (a - r->base) / llama_win_read_region::PAGE;
+            r->reclaim_locked({ { p, p + 1 } }); // an offered page: back in use (read again if the system took it)
             r->fill_locked({ { p, p + 1 } });   // a page another thread filled meanwhile is skipped
             r->check_locked({ { p, p + 1 } });
             return EXCEPTION_CONTINUE_EXECUTION;
@@ -739,6 +811,17 @@ llama_win_read_region::llama_win_read_region(HANDLE hf, size_t n) : size(n) {
     }
     filled.assign((n + PAGE - 1) / PAGE, 0);
     for (auto & ev : evs) { ev = CreateEventW(nullptr, TRUE, FALSE, nullptr); }
+    static const bool vm_api = [] {
+        HMODULE k = GetModuleHandleW(L"kernelbase.dll");
+        if (!k) { k = GetModuleHandleW(L"kernel32.dll"); }
+        if (k) {
+            offer_fn   = reinterpret_cast<fn_offer_t>(GetProcAddress(k, "OfferVirtualMemory"));
+            reclaim_fn = reinterpret_cast<fn_reclaim_t>(GetProcAddress(k, "ReclaimVirtualMemory"));
+        }
+        if (!offer_fn || !reclaim_fn) { offer_fn = nullptr; reclaim_fn = nullptr; }
+        return true;
+    }();
+    GGML_UNUSED(vm_api);
     static const PVOID veh = AddVectoredExceptionHandler(1, llama_win_read_region_veh);
     GGML_ASSERT(veh != nullptr);
     std::lock_guard<std::mutex> lk(g_win_regions_mu);
@@ -752,7 +835,9 @@ llama_win_read_region::~llama_win_read_region() {
         std::lock_guard<std::mutex> lk(g_win_regions_mu);
         g_win_regions.erase(std::find(g_win_regions.begin(), g_win_regions.end(), this));
     }
-    LLAMA_LOG_INFO("%s: lazy tables: %zu reads, %.1f MiB read\n", __func__, n_reads, read_bytes/1048576.0);
+    LLAMA_LOG_INFO("%s: lazy tables: %zu reads, %.1f MiB read; offered to the system %.1f MiB, reclaimed %.1f MiB, taken by it and read "
+            "again %.1f MiB\n", __func__, n_reads, read_bytes/1048576.0, n_offered*(double) PAGE/1048576.0, n_reclaimed*(double) PAGE/1048576.0,
+            n_taken*(double) PAGE/1048576.0);
     VirtualFree(base, 0, MEM_RELEASE);
     for (auto & ev : evs) { if (ev) { CloseHandle(ev); } }
     CloseHandle(h);
@@ -781,8 +866,10 @@ static void llama_win_read_region_prefetch(llama_memory_ranges & mr) {
         if (r->filled_bytes > R::budget()) {
             r->drop_all_locked();   // between graph runs: nothing reads the table now
         }
+        r->reclaim_locked(runs);
         r->fill_locked(runs);
         r->check_locked(runs);
+        r->offer_old_locked(runs);
     }
 }
 

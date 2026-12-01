@@ -403,11 +403,29 @@ struct common_params_speculative {
     }
 
     uint32_t need_n_rs_seq() const {
-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
-        });
-
-        return needs_rs_seq ? draft.n_max : 0u;
+        uint32_t res = 0;
+        for (auto t : types) {
+            switch (t) {
+                case COMMON_SPECULATIVE_TYPE_NONE:
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+                    res = std::max<uint32_t>(res, ngram_simple.size_m);
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+                    res = std::max<uint32_t>(res, ngram_map_k.size_m);
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+                    res = std::max<uint32_t>(res, ngram_map_k4v.size_m);
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+                    res = std::max<uint32_t>(res, (uint32_t) std::max<int32_t>(0, ngram_mod.n_max));
+                    break;
+                default:
+                    res = std::max<uint32_t>(res, (uint32_t) std::max<int32_t>(0, draft.n_max));
+                    break;
+            }
+        }
+        return res;
     }
 };
 
@@ -606,6 +624,7 @@ struct common_params {
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
     bool no_mmproj = false;                     // explicitly disable multimodal model
+    bool mmproj_on_demand = false;              // load the multimodal model only to encode a request's media, free it before the reply
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;
     int image_max_tokens = -1;
@@ -809,6 +828,7 @@ struct common_params {
     int32_t     moe_stream_max_waves = 0;  // cap the expert waves per ubatch and layer, 0 = the safe bound
     int32_t     moe_stream_hugepages = 0;    // 2 MiB-aligned pools + madvise(MADV_HUGEPAGE)
     int32_t     moe_stream_pin = 0;          // cudaHostRegister the pools
+    bool        moe_stream_pin_set = false;
     std::string moe_stream_policy = "";      // "lru" (default), "lfu", "slru"
     int32_t     moe_stream_pred_shared = 0;  // predict from the residual + this layer's shared expert
     int32_t     moe_stream_pred_recall = 0;  // count recall@8 of the layer-ahead guess
@@ -860,7 +880,7 @@ struct common_params {
     int32_t     moe_stream_fused_route = 0;       // 1 = grouped expert selection as one op (router + guesses)
     int32_t     moe_stream_slot_check  = 1;       // 1 = a pair with no RAM slot stops the run, 0 = off (emergency only)
     int32_t     moe_stream_wave_plan   = 0;       // 1 = a multi-wave ubatch's waves from a plan built at wave 0
-    int32_t     moe_stream_wave_victim = 0;       // 1 = wave marks last the call (earlier-wave victims first)
+    int32_t     moe_stream_wave_victim = -1;      // -1 = auto (on with prefill_fast), 0 = off, 1 = wave marks last the call
     int32_t     moe_stream_conv_silu   = 0;       // 1 = KDA conv + SiLU fused on CUDA (same bits)
     int32_t     moe_stream_hc_share    = 0;       // 1 = an FFN hyper-connection combine's weights computed once (same bits)
     int32_t     moe_stream_rs_window   = 0;       // 1 = delta-net state fetch / conv-state write in the GPU window (same bits)
@@ -888,6 +908,26 @@ struct common_params {
     int32_t     moe_stream_prompt_split_places = 128;   // the tail places a prompt call borrows
     int32_t     moe_stream_gpu_wave_skip_zero = 0;  // 1 = GPU prompt matmuls skip the zero-slice pairs (they write 0)
     int32_t     moe_stream_gpu_skip_zero = 0;     // 1 = the GPU mmvq writes 0 for the VRAM pool's zero slices
+    int32_t     moe_stream_prefill_fast  = 0;     // 1 = enable all compatible prefill fast paths
+    int32_t     moe_stream_fast_prefill  = -1;    // -1 = auto (on with --moe-stream), 0 = off, 1 = on
+    int32_t     moe_stream_fast_decode   = -1;    // -1 = auto (on with --moe-stream), 0 = off, 1 = on
+    int32_t     moe_stream_fast_cpu      = -1;    // -1 = auto (on with --moe-stream), 0 = off, 1 = on
+    int32_t     moe_stream_vram_cache    = -1;    // -1 = auto (on with --moe-stream on discrete GPU), 0 = off, 1 = on
+    int32_t     moe_stream_ram_cache     = -1;    // -1 = auto (on with --moe-stream), 0 = off, 1 = on
+    uint32_t    moe_stream_auto_mask     = 0;     // bitmask of knobs auto-enabled by umbrella flags
+    int32_t     moe_stream_mmq_moe_opt   = 0;     // 1 = scale CUDA MMQ ncols_opt by per-expert token count
+    int32_t     moe_stream_gpu_moe_fused = 0;     // 1 = fused dual-bucket gate+up+SwiGLU->INT8->down CUDA prefill
+    int64_t     moe_stream_pinned_ring   = 0;     // bytes of pinned host H2D staging ring (1 = 256 MiB, 0 = off)
+    int32_t     moe_stream_lm_bf16       = 0;     // 1 = BF16 layer-major prompt state (lm_hid / lm_moe)
+    int32_t     moe_stream_lend_output   = 0;     // 1 = lend untied VRAM output.weight during layer-major prefill
+    int32_t     moe_stream_qsa_fused     = 0;     // 1 = zero-mask GQA-transposed QSA sparse attention
+    int32_t     moe_stream_hc_fused      = 0;     // 1 = register-fused hyper-connection up + gated pre-mix
+    int32_t     moe_stream_ple_fast      = 0;     // 1 = deduplicated raw-quant GPU PLE gather + fused dilated conv
+    int64_t     moe_stream_gpu_layers_floor        = 2500LL << 20; // min VRAM room kept for the pool by auto whole-layer budget
+    int64_t     moe_stream_gpu_layers_lend_reclaim = 640LL << 20;  // max prompt-lend reclaim credited by auto whole-layer budget
+    int64_t     moe_stream_copy_ahead_one_below    = 10LL << 30;   // total VRAM threshold below which auto copy-ahead picks 1 set
+    float       moe_stream_gpu_layers_cap          = 0.52f;        // max fraction of pool-GPU room taken by whole layers
+    int32_t     moe_stream_gpu_layers_uniform_max  = 0;            // max uniform whole layers (0 = bounded by cap & floor, -1 = wordstart, > 0 = cap)
     int32_t     moe_stream_plan = 0;              // 1 = the waiting list with late binding (decode words)
     int32_t     moe_stream_plan_bind_early = 0;   // test only - every list entry is bound when it is added
     int32_t     moe_stream_drop_stale = 0;        // with plan 1, unpicked entries / started reads dropped at the target
@@ -927,6 +967,7 @@ struct common_params {
     int32_t     moe_stream_tail_wave_w       = 0; // > 0 = cap GPU tail wave width to N experts (0 = off)
     int32_t     moe_stream_vram_lend_prompt  = 0; // a prompt's big GPU tensors in lent VRAM pool places (0 = off, 1)
     int32_t     moe_stream_vram_lend_short   = 64; // prompt calls of at most N tokens in the real compute buffer
+    int32_t     moe_stream_vram_release      = 0; // the VRAM pool's memory can be given back at run time (set with --mmproj-on-demand)
     int32_t     moe_stream_timing            = 0; // 1 = measure where a call's time goes (host, device, copies, syncs), report it per word
     int32_t     moe_stream_out_check         = 16; // the output's NaN / Inf check: every prompt call + every Nth reply call, 0 = off
     std::string moe_stream_vram_device;           // the GPU that holds the VRAM expert pool, "" = the first GPU
@@ -965,6 +1006,8 @@ struct common_params {
     std::string tts_speaker_file = "";
 
     bool is_gen_docs = false; // whether we are running inside llama-gen-docs
+    bool usage_internal = false; // --help-internal: include internal moe-stream options in usage
+    std::set<std::string> cli_explicit; // canonical opt.args[0] names explicitly supplied via CLI or env
 };
 
 // call once at the start of a program if it uses libcommon

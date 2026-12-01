@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <thread>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -790,6 +791,47 @@ llama_context::llama_context(
     // The context (and the VRAM expert pool) is built - idle-time loading may start after its pause (off: nothing); with
     // --moe-stream-idle-load 2 the RAM pools are filled here first (not for a model loaded without memory)
     if (auto * ms = ctx_moe_stream()) {
+        if (!model.no_alloc() && ms->el_on && !ms->el_ctx_ready.load(std::memory_order_relaxed)) {
+            int64_t kv_host = 0, compute_host = 0;
+            if (memory) {
+                for (const auto & [buft, size] : memory->memory_breakdown()) {
+                    kv_host += ggml_backend_buft_is_host(buft) ? (int64_t) size : 0;
+                }
+                if (!ms->np_started && kv_host > 0) {
+                    memory->clear(true);   // fault pageable host KV pages before idle_arm / el_note_ctx_host so prefill never drains MemFree
+                }
+            }
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                compute_host += ggml_backend_buft_is_host(backend_buft[i])
+                    ? (int64_t) ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]) : 0;
+            }
+            if (!ms->np_started && sched) {
+                ggml_backend_sched_clear_host_buffers(sched.get());
+            }
+            if (backend_cpu != nullptr && sched &&
+                    ggml_backend_sched_get_buffer_type(sched.get(), backend_cpu) == ggml_backend_cpu_buffer_type()) {
+                rg_cb_counted = std::max<int64_t>(rg_cb_counted,
+                    (int64_t) ggml_backend_sched_get_buffer_size(sched.get(), backend_cpu));
+            }
+            ms->el_note_ctx_host(kv_host, compute_host);
+        }
+        if (!model.no_alloc() && ms->cap_settle_due()) {
+            // Fixed pools under a process memory cap: the host KV cache and compute buffers are written once, so the cap's count
+            // holds them, then the pools get what the cap really has left (before the start fill)
+            if (memory && !ms->np_started) {
+                int64_t kv_host = 0;
+                for (const auto & [buft, size] : memory->memory_breakdown()) {
+                    kv_host += ggml_backend_buft_is_host(buft) ? (int64_t) size : 0;
+                }
+                if (kv_host > 0) {
+                    memory->clear(true);
+                }
+            }
+            if (!ms->np_started && sched) {
+                ggml_backend_sched_clear_host_buffers(sched.get());
+            }
+            ms->cap_settle();
+        }
         ms->idle_arm(/* may_fill = */ !model.no_alloc());
     }
 }
@@ -1210,6 +1252,11 @@ void llama_context::sched_reserve() {
             compute_host += ggml_backend_buft_is_host(backend_buft[i]) ? (int64_t) ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]) : 0;
         }
         ggml_backend_sched_clear_host_buffers(sched.get());
+        if (backend_cpu != nullptr &&
+                ggml_backend_sched_get_buffer_type(sched.get(), backend_cpu) == ggml_backend_cpu_buffer_type()) {
+            rg_cb_counted = std::max<int64_t>(rg_cb_counted,
+                (int64_t) ggml_backend_sched_get_buffer_size(sched.get(), backend_cpu));
+        }
         ms->np_start(kv_host, compute_host);
     }
 
@@ -2250,7 +2297,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // between two computes) - wait for them first. Between decode words the GPU is already idle here (the logits were read)
         if (ctx_moe_stream() && ctx_moe_stream()->p1.async_h2d && ggml_backend_sched_get_async_host_input(sched.get())) {
             const int64_t t_tt = ctx_moe_stream()->vf_test_tick_timers ? ggml_time_us() : 0;
-            ggml_backend_sched_synchronize(sched.get());   // (only when the scheduler really turned it on)
+            ggml_backend_sched_wait_async_host_inputs(sched.get());   // wait only for pending async_h2d DMAs, not whole GPU stream
             if (t_tt) {
                 ctx_moe_stream()->vf_tt_sync_us += ggml_time_us() - t_tt;   // TEST ONLY (MOE_STREAM_TEST_VF_TICK_TIMERS)
             }
@@ -2643,7 +2690,7 @@ bool llama_context::lm_layer_major_ok(uint32_t n_tokens_all) {
         return false;   // off, or one ubatch: nothing to reorder (or this call's layer-major attempt failed)
     }
     if (!llama_arch_layer_major(model.arch) ||                      // the model builders that take a layer range (Ling-3.0, Flint, qwen4exp)
-        cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || cparams.n_rs_seq > 0 ||   // MTP and its snapshot slots: not checked
+        cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ||
         cparams.embeddings || !memory ||
         std::find(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), true) !=
             cparams.embeddings_layer_inp.end()) {   // a draft (EAGLE3 / DFlash) reading layer inputs: a group graph has only its own
@@ -2670,7 +2717,9 @@ int64_t llama_context::rg_call_need(uint32_t n_tokens_all, const llama_memory_co
     const auto & hparams = model.hparams;
     const size_t elt = cparams.flash_attn ? 2 : 4;   // the mask's element (build_attn_inp_kq_mask)
     int64_t need = 0;
-    if (lm_layer_major_ok(n_tokens_all) && ggml_backend_dev_type(model.dev_layer(0)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+    const bool host_lm = ggml_backend_dev_type(model.dev_layer(0)) == GGML_BACKEND_DEVICE_TYPE_CPU ||
+                         llama_moe_stream_dev_is_uma(model.dev_layer(0));
+    if (lm_layer_major_ok(n_tokens_all) && host_lm) {
         need += (int64_t) n_tokens_all * lm_call_bytes_sum(hparams, !lm_group_test());
     }
     need += (int64_t) mctx.replay_keep_bytes(elt);
@@ -3188,6 +3237,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
             }
         }
+        {   // TEST ONLY: MOE_STREAM_TEST_VRAM_GIVE_MIB=N gives N MiB of the VRAM pool back at every prompt call's start and every
+            // 16th reply call's (held MOE_STREAM_TEST_VRAM_GIVE_HOLD_MS ms, e.g. to read nvidia-smi), then the take below
+            static const int64_t test_give = getenv("MOE_STREAM_TEST_VRAM_GIVE_MIB") ? (int64_t) atoll(getenv("MOE_STREAM_TEST_VRAM_GIVE_MIB")) << 20 : 0;
+            static const int     test_hold = getenv("MOE_STREAM_TEST_VRAM_GIVE_HOLD_MS") ? atoi(getenv("MOE_STREAM_TEST_VRAM_GIVE_HOLD_MS")) : 0;
+            static int64_t       test_n    = 0;
+            if (test_give > 0 && mstream->vx_given == 0 && (!dec || ++test_n % 16 == 0)) {
+                mstream->vx_give(nullptr, test_give);
+                if (test_hold > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(test_hold));
+                }
+            }
+        }
+        if (mstream->vx_given > 0) {   // pool memory given back to the driver: taken back before any graph can read those places
+            mstream->vx_take();
+        }
         if (mstream->lend_owner == this && mstream->lend_on) {   // before set_decode (VRAM follow's refill of the places at a reply word)
             mstream->lend_call_begin();   // (no front places yet - they come with the call's tensors and its lend)
             lend_kv = (int64_t) b.pos[0] + (int64_t) n_tokens_all;
@@ -3380,26 +3444,47 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // the router's picks and weights [k, T], and with hyper-connection streams also the routed-expert sum lm_moe [n_embd, T] and
         // the FFN combine's inject weights lm_inj [hc, T]; with a GPU expert pool that has a tail they all live in the tail's
         // extension (vacated for this call's GPU-wave graphs first), else in a buffer of their own
+        bool lm_output_lent = false;
+        auto restore_lent_output = [&]() {
+            if (lm_output_lent && !lm_output_backup.empty() && model.output) {
+                synchronize();
+                ggml_backend_tensor_set(model.output, lm_output_backup.data(), 0, lm_output_backup.size());
+                std::vector<uint8_t>().swap(lm_output_backup);
+                lm_output_lent = false;
+            }
+        };
+        struct lent_output_raii_t {
+            decltype(restore_lent_output) & fn;
+            ~lent_output_raii_t() { fn(); }
+        } lent_output_guard{ restore_lent_output };
         if (lm_last0 > 0) {
             auto * ms = ctx_moe_stream();
+            if (ms) { ms->clear_lm_routed_masks(); }
             const int64_t k  = hparams.n_expert_used();
             const int64_t hc = std::max<int64_t>(1, hparams.dsv4_hc_mult);
-            ggml_init_params ip = { 6*ggml_tensor_overhead(), nullptr, true };
-            lm_hctx.reset(ggml_init(ip));
-            lm_hid = ggml_new_tensor_2d(lm_hctx.get(), GGML_TYPE_F32, hparams.n_embd*hc, n_tokens_all);
-            ggml_set_name(lm_hid, "lm_hidden");
-            if (lm_split) {
-                lm_x   = ggml_new_tensor_2d(lm_hctx.get(), GGML_TYPE_F32, hparams.n_embd, n_tokens_all);
-                if (hc > 1) {
-                    lm_moe = ggml_new_tensor_2d(lm_hctx.get(), GGML_TYPE_F32, hparams.n_embd, n_tokens_all);
-                    lm_inj = ggml_new_tensor_2d(lm_hctx.get(), GGML_TYPE_F32, hc, n_tokens_all);
-                    ggml_set_name(lm_moe, "lm_moe_out");
-                    ggml_set_name(lm_inj, "lm_hc_inject");
+            const ggml_type hid_type = (model.prefill_lm_bf16_explicit() &&
+                    ggml_backend_dev_type(model.dev_layer(0)) != GGML_BACKEND_DEVICE_TYPE_CPU)
+                ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+            const auto build_lm_tensors = [&](ggml_type ht) {
+                ggml_init_params ip = { 6*ggml_tensor_overhead(), nullptr, true };
+                lm_hctx.reset(ggml_init(ip));
+                lm_hid = ggml_new_tensor_2d(lm_hctx.get(), ht, hparams.n_embd*hc, n_tokens_all);
+                ggml_set_name(lm_hid, "lm_hidden");
+                lm_x = lm_moe = lm_inj = lm_ids = lm_w = nullptr;
+                if (lm_split) {
+                    lm_x   = ggml_new_tensor_2d(lm_hctx.get(), GGML_TYPE_F32, hparams.n_embd, n_tokens_all);
+                    if (hc > 1) {
+                        lm_moe = ggml_new_tensor_2d(lm_hctx.get(), GGML_TYPE_F32, hparams.n_embd, n_tokens_all);
+                        lm_inj = ggml_new_tensor_2d(lm_hctx.get(), GGML_TYPE_F32, hc, n_tokens_all);
+                        ggml_set_name(lm_moe, "lm_moe_out");
+                        ggml_set_name(lm_inj, "lm_hc_inject");
+                    }
+                    lm_ids = ggml_new_tensor_2d(lm_hctx.get(), GGML_TYPE_I32, k, n_tokens_all);
+                    lm_w   = ggml_new_tensor_2d(lm_hctx.get(), GGML_TYPE_F32, k, n_tokens_all);
+                    ggml_set_name(lm_x, "lm_expert_in"); ggml_set_name(lm_ids, "lm_ids"); ggml_set_name(lm_w, "lm_weights");
                 }
-                lm_ids = ggml_new_tensor_2d(lm_hctx.get(), GGML_TYPE_I32, k, n_tokens_all);
-                lm_w   = ggml_new_tensor_2d(lm_hctx.get(), GGML_TYPE_F32, k, n_tokens_all);
-                ggml_set_name(lm_x, "lm_expert_in"); ggml_set_name(lm_ids, "lm_ids"); ggml_set_name(lm_w, "lm_weights");
-            }
+            };
+            build_lm_tensors(hid_type);
             const auto lm_all_tensors = [&]() {
                 return std::array<ggml_tensor *, 6>{ lm_hid, lm_x, lm_moe, lm_inj, lm_ids, lm_w };
             };
@@ -3447,9 +3532,72 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
             }
             ggml_backend_dev_t dev = model.dev_layer(0);
+            const auto try_lend_output = [&]() -> bool {
+                if (!lm_split || !model.prefill_lend_output_on() ||
+                        !model.output || model.output == model.tok_embd ||
+                        !model.output->buffer || ggml_backend_buffer_is_host(model.output->buffer) ||
+                        !ggml_is_contiguous(model.output)) {
+                    return false;
+                }
+                const size_t al = 256;
+                size_t aux_bytes = 0;
+                for (ggml_tensor * t : { lm_x, lm_moe, lm_inj, lm_ids, lm_w }) {
+                    if (t) { aux_bytes += GGML_PAD(ggml_nbytes(t), al); }
+                }
+                const size_t out_bytes = ggml_nbytes(model.output);
+                const size_t hid_bytes = GGML_PAD(ggml_nbytes(lm_hid), al);
+                if (aux_bytes == 0 || aux_bytes > out_bytes) {
+                    return false;
+                }
+                ggml_backend_buffer_ptr hbuf_only(ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(dev), hid_bytes));
+                if (!hbuf_only) {
+                    return false;
+                }
+                char * hbase = (char *) ggml_backend_buffer_get_base(hbuf_only.get());
+                GGML_ASSERT(ggml_backend_tensor_alloc(hbuf_only.get(), lm_hid, hbase) == GGML_STATUS_SUCCESS);
+                synchronize();
+                if (lm_output_backup.size() != out_bytes) {
+                    if (auto * ms = ctx_moe_stream(); ms && ms->el_on && out_bytes > lm_output_backup.size()) {
+                        ms->el_add_self_budget((int64_t) (out_bytes - lm_output_backup.size()));
+                    }
+                    lm_output_backup.resize(out_bytes);
+                    ggml_backend_tensor_get(model.output, lm_output_backup.data(), 0, out_bytes);
+                }
+                lm_output_lent = true;
+                lm_hbuf = std::move(hbuf_only);
+                size_t off = 0;
+                for (ggml_tensor * t : { lm_x, lm_moe, lm_inj, lm_ids, lm_w }) {
+                    if (t) {
+                        t->buffer = model.output->buffer;
+                        t->data   = (char *) model.output->data + off;
+                        off += GGML_PAD(ggml_nbytes(t), al);
+                    }
+                }
+                return true;
+            };
+            if (!placed && model.prefill_lend_output_explicit()) {
+                placed = try_lend_output();
+            }
             if (!placed) {
                 lm_hbuf.reset(ggml_backend_alloc_ctx_tensors_from_buft(lm_hctx.get(), ggml_backend_dev_buffer_type(dev)));
-                if (!lm_hbuf) {
+                if (lm_hbuf) {
+                    placed = true;
+                }
+            }
+            // Automatic OOM rescue under prefill-fast: shrink lm_hid to BF16 (if not already) and/or lend model.output
+            if (!placed && model.prefill_lm_bf16_on() && lm_hid->type == GGML_TYPE_F32 &&
+                    ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                build_lm_tensors(GGML_TYPE_BF16);
+                lm_hbuf.reset(ggml_backend_alloc_ctx_tensors_from_buft(lm_hctx.get(), ggml_backend_dev_buffer_type(dev)));
+                if (lm_hbuf) {
+                    placed = true;
+                }
+            }
+            if (!placed) {
+                placed = try_lend_output();
+            }
+            if (!placed) {
+                if (true) {
                     LLAMA_LOG_ERROR("%s: layer-major: could not allocate the call's tensors (%.1f MiB of hidden state on %s)\n", __func__,
                             ggml_nbytes(lm_hid)/1048576.0, ggml_backend_dev_name(dev));
                     lm_hid = lm_x = lm_moe = lm_inj = lm_ids = lm_w = nullptr; lm_hctx.reset();
@@ -3484,6 +3632,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             static const bool pe_all = getenv("MOE_STREAM_PROMPT_END_ALL") && atoi(getenv("MOE_STREAM_PROMPT_END_ALL")) != 0;
             ms->lm_call_begin(n_tokens_all, !ms->is_decode() && n_tokens_all > 1 && n_outputs_all > 0 &&
                     (pe_all || n_tokens_all < cparams.n_batch));
+            ms->lm_pp_tokens.store((int64_t) n_tokens_all, std::memory_order_relaxed);
+            ms->lm_pp_layer.store(0, std::memory_order_relaxed);
+            ms->lm_pp_layers.store((int32_t) hparams.n_layer(), std::memory_order_relaxed);
         }
         for (int il0 = 0; il0 < lm_last0; il0 += lm_g) {
             if (auto * ms = ctx_moe_stream()) {
@@ -3586,12 +3737,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
             lm_phase = 0;
             lm_signal_done(il0, il0 + lm_g);   // the group's streamed layers are done with this call
+            if (auto * ms = ctx_moe_stream()) {
+                ms->lm_pp_layer.store(std::min(il0 + lm_g, lm_last0), std::memory_order_relaxed);
+            }
             // MOE_STREAM_TEST_LM_DUMP=1 (test only, read once): the call's hidden state after each layer group, per n_ubatch piece
             static const bool test_dump = getenv("MOE_STREAM_TEST_LM_DUMP") && atoi(getenv("MOE_STREAM_TEST_LM_DUMP")) != 0;
             if (test_dump && lm_hid) {
                 synchronize();
                 std::vector<float> h(ggml_nelements(lm_hid));
-                ggml_backend_tensor_get(lm_hid, h.data(), 0, ggml_nbytes(lm_hid));
+                if (lm_hid->type == GGML_TYPE_BF16) {
+                    std::vector<ggml_bf16_t> hb(ggml_nelements(lm_hid));
+                    ggml_backend_tensor_get(lm_hid, hb.data(), 0, ggml_nbytes(lm_hid));
+                    for (size_t i = 0; i < hb.size(); ++i) { h[i] = ggml_bf16_to_fp32(hb[i]); }
+                } else {
+                    ggml_backend_tensor_get(lm_hid, h.data(), 0, ggml_nbytes(lm_hid));
+                }
                 const int64_t ne0 = lm_hid->ne[0], T = lm_hid->ne[1];
                 for (int64_t r0 = 0; r0 < T; r0 += cparams.n_ubatch) {
                     const int64_t r1 = std::min<int64_t>(T, r0 + cparams.n_ubatch);
@@ -3606,6 +3766,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
             }
         }
+        restore_lent_output();
         if (lm_last0 > 0 && !mctx->rewind()) {
             LLAMA_LOG_ERROR("%s: layer-major: the memory cannot go back to the first ubatch\n", __func__);
             const bool cut = lm_remove_call();
@@ -3905,6 +4066,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (lm_on && lm_last0 > 0) {   // the last group's streamed layers are done with this call
         lm_signal_done(lm_last0, (int) hparams.n_layer());
         lm_complete = true;
+        if (auto * ms = ctx_moe_stream()) {
+            ms->lm_pp_layer.store((int32_t) hparams.n_layer(), std::memory_order_relaxed);   // (the last group ran per ubatch)
+        }
     }
 
     if (cc_active) {   // a kept cut is complete when every recurrent layer copied its rows there
@@ -7270,6 +7434,15 @@ int32_t llama_moe_stream_gpu_layer_to_drop(const llama_model * model) {
     return mstream ? mstream->whole_layer_to_drop(llama_memory_alloc_failed_dev()) : -1;
 }
 
+bool llama_moe_stream_get_prompt_pass(const llama_context * ctx, int32_t * layer, int32_t * n_layer, int64_t * n_tokens) {
+    const auto * mstream = ctx ? ctx->get_model().moe_stream() : nullptr;
+    const int32_t n = mstream ? mstream->lm_pp_layers.load(std::memory_order_relaxed) : 0;
+    if (layer)    { *layer    = n > 0 ? mstream->lm_pp_layer.load(std::memory_order_relaxed)  : 0; }
+    if (n_layer)  { *n_layer  = n; }
+    if (n_tokens) { *n_tokens = n > 0 ? mstream->lm_pp_tokens.load(std::memory_order_relaxed) : 0; }
+    return n > 0;
+}
+
 bool llama_moe_stream_get_layout(const llama_context * ctx, llama_moe_stream_layout * out) {
     const auto * mstream = ctx ? ctx->get_model().moe_stream() : nullptr;
 
@@ -7654,6 +7827,18 @@ void llama_moe_stream_idle(const llama_context * ctx) {
     if (ctx && ctx->ctx_moe_stream()) {
         ctx->ctx_moe_stream()->el_reply_end();
     }
+}
+
+int64_t llama_moe_stream_vram_give(llama_context * ctx, ggml_backend_dev_t dev, int64_t bytes) {
+    return ctx && ctx->ctx_moe_stream() ? ctx->ctx_moe_stream()->vx_give(dev, bytes) : 0;
+}
+
+bool llama_moe_stream_vram_take(llama_context * ctx) {
+    return ctx && ctx->ctx_moe_stream() ? ctx->ctx_moe_stream()->vx_take() : true;
+}
+
+int64_t llama_moe_stream_ram_lend(llama_context * ctx, int64_t bytes) {
+    return ctx && ctx->ctx_moe_stream() ? ctx->ctx_moe_stream()->ram_lend(bytes) : 0;
 }
 
 void llama_perf_context_reset(llama_context * ctx) {

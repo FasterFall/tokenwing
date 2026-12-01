@@ -56,6 +56,7 @@ struct clip_context_params {
     ggml_backend_sched_eval_callback cb_eval;
     void * cb_eval_user_data;
     bool no_alloc;
+    bool weights_on_demand; // no backend and no weights until clip_load_weights()
     mtmd_progress_callback progress_callback;
     void * progress_callback_user_data;
 };
@@ -72,6 +73,12 @@ struct clip_init_result clip_init(const char * fname, struct clip_context_params
 int clip_get_image_max_tokens(const struct clip_ctx * ctx);
 
 void clip_free(struct clip_ctx * ctx);
+
+// weights on demand: the backends, the weights and the compute buffers (on the accelerator when use_gpu and
+// the context was made with use_gpu, else on the CPU); false = not loaded (nothing is left allocated)
+bool clip_load_weights(struct clip_ctx * ctx, bool use_gpu);
+void clip_free_weights(struct clip_ctx * ctx);
+bool clip_weights_loaded(const struct clip_ctx * ctx);
 
 // TODO: should be enum, not string
 const char * clip_patch_merge_type(const struct clip_ctx * ctx);

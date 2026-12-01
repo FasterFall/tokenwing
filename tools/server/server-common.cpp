@@ -967,14 +967,24 @@ server_tokens process_mtmd_prompt(
         const std::string & prompt,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
-        bool is_placeholder) {
+        bool is_placeholder,
+        const std::vector<int32_t> & file_max_tokens) {
     // these will be freed upon going out of scope
     mtmd::bitmaps bitmaps;
     std::vector<mtmd_helper::video_ptr> videos;
-    for (auto & file : files) {
+    for (size_t i = 0; i < files.size(); i++) {
+        const auto & file = files[i];
         auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder, init_opt);
         if (!out.bitmap) {
             throw std::runtime_error("Failed to load image or audio file");
+        }
+        if (i < file_max_tokens.size() && file_max_tokens[i] > 0) {
+            mtmd_bitmap_set_max_tokens(out.bitmap, file_max_tokens[i]);
+            const char * base_id = mtmd_bitmap_get_id(out.bitmap);
+            if (base_id && base_id[0] != '\0') {
+                std::string scoped_id = std::string(base_id) + ":mt=" + std::to_string(file_max_tokens[i]);
+                mtmd_bitmap_set_id(out.bitmap, scoped_id.c_str());
+            }
         }
         bitmaps.entries.emplace_back(out.bitmap);
         if (out.video_ctx) {
@@ -1182,8 +1192,41 @@ static void handle_media(
     }
 }
 
+// Map OpenAI image_url.detail / optional max_tokens to a per-image token cap (-1 = model/context default).
+static int32_t parse_image_detail_max_tokens(const json & image_url) {
+    if (image_url.contains("max_tokens") && !image_url.at("max_tokens").is_null()) {
+        if (!image_url.at("max_tokens").is_number_integer()) {
+            throw std::invalid_argument("image_url.max_tokens must be a positive integer");
+        }
+        const int64_t val = image_url.at("max_tokens").get<int64_t>();
+        if (val <= 0 || val > INT32_MAX) {
+            throw std::invalid_argument("image_url.max_tokens must be a positive integer");
+        }
+        return static_cast<int32_t>(val);
+    }
+
+    if (image_url.contains("detail") && !image_url.at("detail").is_null()) {
+        if (!image_url.at("detail").is_string()) {
+            throw std::invalid_argument("image_url.detail must be a string ('auto', 'low', 'high', or 'original')");
+        }
+        const std::string detail = image_url.at("detail").get<std::string>();
+        if (detail == "low") {
+            return 512;
+        }
+        if (detail == "auto" || detail == "high" || detail == "original" || detail.empty()) {
+            return -1;
+        }
+        throw std::invalid_argument("invalid image_url.detail: must be 'auto', 'low', 'high', or 'original'");
+    }
+    return -1;
+}
+
 // load media files from an OAI content array, then replace each media part with a media marker text part
-static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files) {
+static void oaicompat_content_load_media(
+        json & content,
+        const server_chat_params & opt,
+        std::vector<raw_buffer> & out_files,
+        std::vector<int32_t> * out_file_max_tokens = nullptr) {
     for (auto & p : content) {
         std::string type = json_value(p, "type", std::string());
         if (type == "image_url") {
@@ -1193,7 +1236,11 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
 
             json image_url = json_value(p, "image_url", json::object());
             std::string url = json_value(image_url, "url", std::string());
+            const int32_t max_tokens = parse_image_detail_max_tokens(image_url);
             handle_media(out_files, url, opt.media_path);
+            if (out_file_max_tokens) {
+                out_file_max_tokens->push_back(max_tokens);
+            }
 
             p["type"] = "media_marker";
             p["text"] = get_media_marker();
@@ -1209,6 +1256,9 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             std::string url  = json_value(input_audio, "data",
                                     json_value(input_audio, "url", std::string()));
             handle_media(out_files, url, opt.media_path);
+            if (out_file_max_tokens) {
+                out_file_max_tokens->push_back(-1);
+            }
 
             p["type"] = "media_marker";
             p["text"] = get_media_marker();
@@ -1224,6 +1274,9 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             std::string url  = json_value(input_video, "data",
                                     json_value(input_video, "url", std::string()));
             handle_media(out_files, url, opt.media_path);
+            if (out_file_max_tokens) {
+                out_file_max_tokens->push_back(-1);
+            }
 
             p["type"] = "media_marker";
             p["text"] = get_media_marker();
@@ -1242,7 +1295,8 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
     }
 
     std::vector<raw_buffer> files;
-    oaicompat_content_load_media(content, opt, files);
+    std::vector<int32_t> file_max_tokens;
+    oaicompat_content_load_media(content, opt, files, &file_max_tokens);
 
     std::string prompt;
     for (const auto & p : content) {
@@ -1252,7 +1306,7 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
     if (files.empty()) {
         return server_tokens(common_tokenize(vocab, prompt, add_special, parse_special), false);
     }
-    return process_mtmd_prompt(mctx, prompt, files, init_opt);
+    return process_mtmd_prompt(mctx, prompt, files, init_opt, false, file_max_tokens);
 }
 
 // used by /chat/completions endpoint
@@ -1261,7 +1315,8 @@ json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session)
+    common_chat_session & out_session,
+    std::vector<int32_t> * out_file_max_tokens)
 {
     json llama_params;
 
@@ -1343,7 +1398,7 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("Expected 'content' to be a string or an array");
         }
 
-        oaicompat_content_load_media(content, opt, out_files);
+        oaicompat_content_load_media(content, opt, out_files, out_file_max_tokens);
     }
 
     auto caps = common_chat_templates_get_caps(opt.tmpls.get());

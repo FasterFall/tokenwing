@@ -291,7 +291,8 @@ server_tokens process_mtmd_prompt(
                                         const std::string & prompt,
                                         const std::vector<raw_buffer> & files,
                                         const mtmd_helper_init_opt & init_opt,
-                                        bool is_placeholder = false);
+                                        bool is_placeholder = false,
+                                        const std::vector<int32_t> & file_max_tokens = {});
 
 /**
  * break the input "prompt" object into multiple prompt if needed, then tokenize them
@@ -353,7 +354,8 @@ json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session);
+    common_chat_session & out_session,
+    std::vector<int32_t> * out_file_max_tokens = nullptr);
 
 // used by /embeddings endpoint, content has the same format as a chat message content array
 server_tokens tokenize_oai_content_array(

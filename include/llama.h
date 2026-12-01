@@ -551,9 +551,9 @@ extern "C" {
         // A CPU split's output in the GPU's pinned host buffer goes to the next GPU split with an
         // async H2D on that GPU's stream and no host wait (one GPU, no pipeline parallelism); 0 = off (a synchronous copy)
         int32_t      moe_stream_async_h2d;
-        // Elastic RAM - the pools give RAM back on memory pressure / low headroom and take it back smoothly when calm;
-        // 0 = off (fixed pools). ram_margin: bytes to leave free (0 = OS default: 1.25 GiB Linux / 1.5 GiB Win & macOS);
-        // elastic_opts: "keep=..,gap=..,again=..,settle=..,refillstep=..,refillms=..,softmin=..,min=.." (NULL = defaults)
+        // Elastic RAM - the pools follow the other programs' memory: RAM is given back when they take some and taken back in steps
+        // when they release it; 0 = off (fixed pools). ram_margin: bytes to leave free (0 = OS default: 1.25 GiB Linux / 1.5 GiB
+        // Win & macOS); elastic_opts: "keep=..,follow=..,settle=..,refillstep=..,refillms=..,softmin=..,min=.." (NULL = defaults)
         int32_t      moe_stream_elastic;
         int64_t      moe_stream_ram_margin;
         const char * moe_stream_elastic_opts;
@@ -603,6 +603,24 @@ extern "C" {
                                                 //      under ROCm/HIP, 0 = off
         int32_t      moe_stream_hip_sync;       // ROCm/HIP CPU-GPU handoff spin-poll before kernel wait (1 = auto 400 us, > 1 = spin window
                                                 //      in us, 0 = off)
+        int32_t      moe_stream_prefill_fast;   // 1 = turn on all compatible prefill fast paths below, 0 = off
+        int32_t      moe_stream_mmq_moe_opt;    // 1 = scale CUDA MMQ ncols_opt by per-expert token count + skip pre-zeroed padding clears, 0 = off
+        int32_t      moe_stream_gpu_moe_fused;  // 1 = fused dual-bucket gate+up+SwiGLU->INT8->down + weighted-sum CUDA prefill engine, 0 = off
+        int64_t      moe_stream_pinned_ring;    // bytes of pinned host H2D staging ring for streamed prompt waves (1 = 256 MiB, 0 = off)
+        int32_t      moe_stream_lm_bf16;        // 1 = store layer-major prompt hidden state (lm_hid / lm_moe) in BF16, 0 = F32
+        int32_t      moe_stream_lend_output;    // 1 = lend untied VRAM output.weight during non-final layer-major groups, 0 = off
+        int32_t      moe_stream_qsa_fused;      // 1 = zero-mask index-gathered GQA-transposed sparse attention on qwen4exp, 0 = off
+        int32_t      moe_stream_hc_fused;       // 1 = register-fused hyper-connection w_up + gated pre-mix on qwen4exp, 0 = off
+        int32_t      moe_stream_ple_fast;       // 1 = deduplicated LBA-sorted raw-quant PLE GPU gather + fused dilated conv, 0 = off
+        int64_t      moe_stream_gpu_layers_floor;        // min VRAM room kept for the expert pool by auto whole-layer budget (default 2500 MiB)
+        int64_t      moe_stream_gpu_layers_lend_reclaim; // max prompt-lend reclaim credited by auto whole-layer budget (default 640 MiB)
+        int64_t      moe_stream_copy_ahead_one_below;    // total VRAM threshold below which auto copy-ahead picks 1 set (default 10 GiB)
+        float        moe_stream_gpu_layers_cap;          // max fraction of pool-GPU room taken by whole layers (default 0.52)
+        int32_t      moe_stream_gpu_layers_uniform_max;  // max uniform whole layers (0 = bounded by cap & floor, -1 = wordstart, > 0 = cap)
+        uint32_t     moe_stream_auto_mask;      // bitmask of knobs auto-enabled by umbrella CLI groups (1=vram_free, 2=copy_ahead, 4=correction, 8=vram_list, 16=hip_mmvq, 32=hip_sync, 64=auto_gl, 128=pinned staging ring by a timed copy)
+        int32_t      moe_stream_vram_release;   // 1 = the VRAM expert pool's memory can be given back to the GPU driver between calls and
+                                                //      taken again (llama_moe_stream_vram_give / _take; needs VRAM follow and a CUDA GPU with
+                                                //      virtual memory management), 0 = off
 
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
@@ -2241,6 +2259,12 @@ extern "C" {
     // fill out; returns false when streaming is off
     LLAMA_API bool llama_moe_stream_get_layout(const struct llama_context * ctx, struct llama_moe_stream_layout * out);
 
+    // The prompt call that runs layer by layer now (--moe-stream-layer-major), for a progress bar: *layer = the layers its pass has
+    // finished (0 .. *n_layer; it reaches *n_layer when every layer has run), *n_layer = the model layers the pass goes through,
+    // *n_tokens = the tokens of the call. Returns false (all 0) when no such call runs - a call that is not layer-major (a reply
+    // word, a prompt of at most one ubatch) never shows here - or streaming is off. Safe to call from another thread while the call runs: it only reads
+    LLAMA_API bool llama_moe_stream_get_prompt_pass(const struct llama_context * ctx, int32_t * layer, int32_t * n_layer, int64_t * n_tokens);
+
     // For the --cache-disk header: the K / V rotation matrix sizes of the context's attention cache
     // (0 = no rotation) and the sizes the rule gives with the rotation switches left on; false (all 0) when the context's
     // memory has no attention cache of a kind this knows
@@ -2253,6 +2277,19 @@ extern "C" {
     // With --moe-stream-elastic 1: a reply has ended and nothing runs - the engine may take back free RAM now and refill
     // the new slots with the experts a give-back dropped (idle-time reads, cancelled when the next request starts). No-op otherwise
     LLAMA_API void llama_moe_stream_idle(const struct llama_context * ctx);
+
+    // The VRAM expert pool's memory given back to the GPU driver for a while (llama_model_params.moe_stream_vram_release = 1):
+    // about `bytes` from the pool on `dev` (NULL = the pool's GPU) - the least-used places, whose experts step aside (to RAM where
+    // RAM has room for a copy). Returns the bytes given back; 0 = the pool cannot give that much (nothing changed). Only between calls
+    LLAMA_API int64_t llama_moe_stream_vram_give(struct llama_context * ctx, ggml_backend_dev_t dev, int64_t bytes);
+    // The given memory taken back; the places are refilled from RAM in the background. The next decode call takes it back by
+    // itself. false = the driver could not give the memory back yet (the places stay unused, a later call tries again)
+    LLAMA_API bool    llama_moe_stream_vram_take(struct llama_context * ctx);
+
+    // `bytes` of RAM this process is about to use for a while outside the RAM plan (a vision encoder loaded on the CPU): with --moe-stream
+    // the RAM pools make room for it now - elastic RAM lends it until the next call has ended, the fixed pools give back what free RAM
+    // lacks and take it back once the room is there again. Returns the bytes made free (0: there was room, or no pools). Only between calls
+    LLAMA_API int64_t llama_moe_stream_ram_lend(struct llama_context * ctx, int64_t bytes);
 
     // what --moe-stream would do for a model and a sidecar
     struct llama_moe_stream_plan {
@@ -2304,8 +2341,7 @@ extern "C" {
     LLAMA_API int32_t llama_moe_stream_gpu_layer_to_drop(const struct llama_model * model);
 
     // The RAM to pass as ram_free: ram_free when it is not 0; else the RAM headroom (ram_margin, else opts keep=, else 1280 MiB on
-    // Linux, 1536 MiB on Windows / macOS, 2 GiB with no swap), with --moe-stream-elastic 1 and no --moe-stream-slots plus half the
-    // gap (opts gap=, at most 256 MiB)
+    // Linux, 1536 MiB on Windows / macOS, 2 GiB with no swap). The same with elastic RAM on or off (elastic and slots are not read)
     LLAMA_API int64_t llama_moe_stream_start_ram_free(int32_t elastic, int32_t slots, int64_t ram_free, int64_t ram_margin,
                                                       const char * elastic_opts);
 
