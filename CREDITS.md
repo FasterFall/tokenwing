@@ -28,3 +28,4 @@ Thanks to these projects. Each does something exceptionally well, and parts of t
 | CPU-GPU hand-off timers, and the weighted sum as one CPU op | [hikarioyama](https://github.com/hikarioyama/llama.cpp-glm52) |
 | One timeline trace of the I/O threads and compute | [PowerInfer](https://github.com/SJTU-IPADS/PowerInfer) |
 | Correction files for models with BF16 or F16 routers, and VRAM places split between layers by score | [grawnchtoader](https://github.com/grawnchtoader) |
+| Splitting on whitespace when the system's regex cannot handle a model's pattern, so a request never fails in the word splitter | [randumb-dani](https://github.com/randumb-dani) |
