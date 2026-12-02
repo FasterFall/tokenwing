@@ -1131,7 +1131,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     const ggml_type vt_qsa = mctx_hyb->get_attn()->get_v(ctx0, il)->type;
     static const bool qsa_force = std::getenv("GGML_CUDA_QSA_FUSED") && std::atoi(std::getenv("GGML_CUDA_QSA_FUSED")) > 1;
     const bool qsa_regime_ok = qsa_force || n_tokens <= 32 || inp_kpool->n_kv >= 64 * inp_kpool->n_sel;
-    if (model.prefill_qsa_fused_on() && qsa_regime_ok && cparams.flash_attn && !hparams.attn_soft_cap && hparams.f_max_alibi_bias == 0.0f &&
+    // (the CUDA cell builder sorts up to 8192 picked pools: QSA_BUILD_MAX_POOLS in ggml-cuda/qsa-sparse-attn.cuh)
+    if (model.prefill_qsa_fused_on() && qsa_regime_ok && n_top_pool <= 8192 && cparams.flash_attn && !hparams.attn_soft_cap && hparams.f_max_alibi_bias == 0.0f &&
             (hd_qsa == 64 || hd_qsa == 128 || hd_qsa == 256) && kt_qsa == vt_qsa &&
             (kt_qsa == GGML_TYPE_F16  || kt_qsa == GGML_TYPE_BF16 ||
              kt_qsa == GGML_TYPE_Q8_0 || kt_qsa == GGML_TYPE_Q4_0) &&

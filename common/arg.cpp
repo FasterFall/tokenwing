@@ -1061,12 +1061,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                     ? std::min<int32_t>(1024, params.n_batch)
                     : std::min<int32_t>(2048, params.n_batch);
             }
-#ifndef _WIN32
-            // Windows leaves the prefill fast paths off unless asked: with them on, a reply after a long prompt ran ~14x slower there
-            // (Qwen: 1.1 against 15 tok/s after an 8.8k-token prompt) while the prompt itself was read no faster. On Linux they make
-            // long prompts ~30 % faster and the reply after one is as fast as without them.
             if (!has("--moe-stream-prefill-fast"))      { params.moe_stream_prefill_fast      = 1; }
-#endif
             if (!has("--moe-stream-pinned-ring") && params.moe_stream_prefill_fast == 1) {
                 params.moe_stream_pinned_ring = (int64_t) 64 << 20;
                 params.moe_stream_auto_mask  |= (1u << 7);   // not given by hand: the engine times both copy ways and uses the faster

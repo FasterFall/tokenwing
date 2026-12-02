@@ -11,6 +11,10 @@ void ggml_cuda_set_hc_fused(bool on);
 bool ggml_cuda_ple_fast_enabled();
 void ggml_cuda_set_ple_fast(bool on);
 
+// The most picked pools a token row may have (the sort holds them in shared memory, 4 bytes each); the graph
+// (src/models/qwen4exp.cpp) takes this path only up to it.
+#define QSA_BUILD_MAX_POOLS 8192
+
 // Builds sorted compact cell indices [n_sel, n_tokens] (int32, -1 sentinel for inactive slots)
 // directly from (top_k, score, pool_idxs, tail_idxs) without allocating an [n_kv, n_tokens] mask.
 void ggml_cuda_qsa_build_cells(

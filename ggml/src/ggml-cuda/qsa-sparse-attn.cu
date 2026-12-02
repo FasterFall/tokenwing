@@ -53,7 +53,15 @@ void ggml_cuda_set_ple_fast(bool on) {
     g_ple_fast_on.store(on, std::memory_order_relaxed);
 }
 
-static __global__ void qsa_build_sorted_cells_kernel(
+// The threads of one block of qsa_build_sorted_cells_kernel (4 warps of 32).
+#define QSA_BUILD_THREADS 128
+
+// One block per token row: the picked pools sorted (bitonic sort in shared memory, so the cells are read in cache order),
+// their cells written in that order and packed (the attention kernel stops at the first group of 8 empty entries), then
+// the tail cells not already listed, and -1 for the rest of the row. All threads take part in every step: the row holds
+// up to top_k cells, so a single thread walking it (and checking each cell against those before) costs milliseconds per
+// layer once the context is long.
+static __global__ void __launch_bounds__(QSA_BUILD_THREADS) qsa_build_sorted_cells_kernel(
         const int32_t * __restrict__ top_k,
         const float *   __restrict__ score,
         const int32_t * __restrict__ pool_idxs,
@@ -65,114 +73,113 @@ static __global__ void qsa_build_sorted_cells_kernel(
         int32_t                      n_tail,
         int32_t                      n_sel,
         int32_t                      n_kv,
+        int32_t                      sort_n,
         int64_t                      stk1,
         int64_t                      ssc1,
         int64_t                      spi1,
         int64_t                      sti1,
         int64_t                      sd1) {
-    __shared__ int32_t s_pools[256];
-    __shared__ int32_t s_write_pos;
+    extern __shared__ int32_t s_pools[];   // sort_n entries: a power of two >= n_top_pool
+    __shared__ int32_t s_warp[QSA_BUILD_THREADS / 32];
+    __shared__ int32_t s_out_n;
 
-    const int tok = blockIdx.x;
-    const int tid = threadIdx.x;
+    const int tok  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int lane = tid % 32;
+    const int warp = tid / 32;
 
-    int sort_n = 1;
-    while (sort_n < n_top_pool && sort_n < 256) {
-        sort_n <<= 1;
-    }
-
-    if (n_top_pool <= 256) {
-        for (int i = tid; i < sort_n; i += blockDim.x) {
-            int32_t p = INT32_MAX;
-            if (i < n_top_pool) {
-                const int32_t cand = top_k[(int64_t) tok * stk1 + i];
-                if (cand >= 0 && cand < n_pool) {
-                    const float sc = score[(int64_t) tok * ssc1 + cand];
-                    if (sc > -INFINITY) {
-                        p = cand;
-                    }
-                }
-            }
-            s_pools[i] = p;
-        }
-        __syncthreads();
-
-        for (int k = 2; k <= sort_n; k <<= 1) {
-            for (int j = k >> 1; j > 0; j >>= 1) {
-                for (int i = tid; i < sort_n; i += blockDim.x) {
-                    const int ixj = i ^ j;
-                    if (ixj > i) {
-                        const bool asc = ((i & k) == 0);
-                        const int32_t a = s_pools[i];
-                        const int32_t b = s_pools[ixj];
-                        if ((asc && a > b) || (!asc && a < b)) {
-                            s_pools[i]   = b;
-                            s_pools[ixj] = a;
-                        }
-                    }
-                }
-                __syncthreads();
+    // live picked pools, INT32_MAX for the rest, sorted ascending
+    for (int i = tid; i < sort_n; i += QSA_BUILD_THREADS) {
+        int32_t p = INT32_MAX;
+        if (i < n_top_pool) {
+            const int32_t cand = top_k[(int64_t) tok * stk1 + i];
+            if (cand >= 0 && cand < n_pool && score[(int64_t) tok * ssc1 + cand] > -INFINITY) {
+                p = cand;
             }
         }
+        s_pools[i] = p;
     }
-
     if (tid == 0) {
-        int32_t out_n = 0;
-        int32_t * out_row = dst_cells + (int64_t) tok * sd1;
-        const int lim = n_top_pool <= 256 ? n_top_pool : 0;
-        auto push_unique_cell = [&](int32_t cell) {
-            if (cell < 0 || cell >= n_kv || out_n >= n_sel) {
-                return;
-            }
-            for (int k = 0; k < out_n; ++k) {
-                if (out_row[k] == cell) {
-                    return;
-                }
-            }
-            out_row[out_n++] = cell;
-        };
-        if (lim > 0) {
-            for (int i = 0; i < lim; ++i) {
-                const int32_t p = s_pools[i];
-                if (p == INT32_MAX) {
-                    break;
-                }
-                if (i > 0 && p == s_pools[i - 1]) {
-                    continue;
-                }
-                const int32_t * prow = pool_idxs + (int64_t) p * spi1;
-                for (int c = 0; c < kpool; ++c) {
-                    const int32_t cell = prow[c];
-                    if (cell >= 0 && cell < n_kv && out_n < n_sel) {
-                        out_row[out_n++] = cell;
-                    }
-                }
-            }
-        } else {
-            for (int i = 0; i < n_top_pool; ++i) {
-                const int32_t p = top_k[(int64_t) tok * stk1 + i];
-                if (p < 0 || p >= n_pool) {
-                    continue;
-                }
-                const float sc = score[(int64_t) tok * ssc1 + p];
-                if (!(sc > -INFINITY)) {
-                    continue;
-                }
-                const int32_t * prow = pool_idxs + (int64_t) p * spi1;
-                for (int c = 0; c < kpool; ++c) {
-                    push_unique_cell(prow[c]);
-                }
-            }
-        }
-        for (int c = 0; c < n_tail; ++c) {
-            push_unique_cell(tail_idxs[(int64_t) tok * sti1 + c]);
-        }
-        s_write_pos = out_n;
+        s_out_n = 0;
     }
     __syncthreads();
 
+    for (int k = 2; k <= sort_n; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < sort_n; i += QSA_BUILD_THREADS) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const bool asc = (i & k) == 0;
+                    const int32_t a = s_pools[i];
+                    const int32_t b = s_pools[ixj];
+                    if ((asc && a > b) || (!asc && a < b)) {
+                        s_pools[i]   = b;
+                        s_pools[ixj] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
     int32_t * out_row = dst_cells + (int64_t) tok * sd1;
-    for (int i = s_write_pos + tid; i < n_sel; i += blockDim.x) {
+
+    // the cells of each pool once, in pool order: candidate i is cell i % kpool of the i / kpool-th pool; a block-wide
+    // prefix count of the kept ones gives each its place
+    const int n_cand = n_top_pool * kpool;
+    for (int base = 0; base < n_cand; base += QSA_BUILD_THREADS) {
+        const int i = base + tid;
+        int32_t cell = -1;
+        if (i < n_cand) {
+            const int     pi = i / kpool;
+            const int32_t p  = s_pools[pi];
+            if (p != INT32_MAX && (pi == 0 || p != s_pools[pi - 1])) {
+                const int32_t c = pool_idxs[(int64_t) p * spi1 + (i - pi * kpool)];
+                if (c >= 0 && c < n_kv) {
+                    cell = c;
+                }
+            }
+        }
+        const uint32_t kept = (uint32_t) __ballot_sync((uint64_t) 0xffffffff, (int) (cell >= 0));   // (HIP wants a 64-bit mask)
+        if (lane == 0) {
+            s_warp[warp] = __popc(kept);
+        }
+        __syncthreads();
+        int pos = s_out_n + __popc(kept & ((1u << lane) - 1u));
+        for (int w = 0; w < warp; ++w) {
+            pos += s_warp[w];
+        }
+        if (cell >= 0 && pos < n_sel) {
+            out_row[pos] = cell;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int n = s_out_n;
+            for (int w = 0; w < QSA_BUILD_THREADS / 32; ++w) {
+                n += s_warp[w];
+            }
+            s_out_n = min(n, n_sel);
+        }
+        __syncthreads();
+    }
+
+    // the tail cells (a few), each unless the row has it already
+    for (int c = 0; c < n_tail; ++c) {
+        const int32_t cell  = tail_idxs[(int64_t) tok * sti1 + c];
+        const int     out_n = s_out_n;
+        bool skip = cell < 0 || cell >= n_kv || out_n >= n_sel;
+        for (int k = tid; !skip && k < out_n; k += QSA_BUILD_THREADS) {
+            skip = out_row[k] == cell;
+        }
+        skip = __syncthreads_or(skip);
+        if (!skip && tid == 0) {
+            out_row[out_n] = cell;
+            s_out_n        = out_n + 1;
+        }
+        __syncthreads();
+    }
+
+    for (int i = s_out_n + tid; i < n_sel; i += QSA_BUILD_THREADS) {
         out_row[i] = -1;
     }
 }
@@ -192,13 +199,20 @@ void ggml_cuda_qsa_build_cells(
     const int32_t n_tail     = (int32_t) tail_idxs->ne[0];
     const int32_t n_sel      = (int32_t) dst_cells->ne[0];
 
-    qsa_build_sorted_cells_kernel<<<nt, 128, 0, ctx.stream()>>>(
+    int32_t sort_n = 1;
+    while (sort_n < n_top_pool) {
+        sort_n <<= 1;
+    }
+    // (the graph takes this path only for n_top_pool <= QSA_BUILD_MAX_POOLS, see qwen4exp.cpp)
+    GGML_ASSERT(sort_n <= QSA_BUILD_MAX_POOLS);
+
+    qsa_build_sorted_cells_kernel<<<nt, QSA_BUILD_THREADS, sort_n * sizeof(int32_t), ctx.stream()>>>(
         (const int32_t *) top_k->data,
         (const float *)   score->data,
         (const int32_t *) pool_idxs->data,
         (const int32_t *) tail_idxs->data,
         (int32_t *)       dst_cells->data,
-        n_top_pool, n_pool, kpool, n_tail, n_sel, n_kv,
+        n_top_pool, n_pool, kpool, n_tail, n_sel, n_kv, sort_n,
         (int64_t)(top_k->nb[1]     / sizeof(int32_t)),
         (int64_t)(score->nb[1]     / sizeof(float)),
         (int64_t)(pool_idxs->nb[1] / sizeof(int32_t)),
@@ -286,7 +300,9 @@ static __global__ void __launch_bounds__(128) qsa_gqa_transposed_attn_kernel(
         int64_t                      ssel1,
         size_t                       nbd1,
         size_t                       nbd2,
-        size_t                       nbd3) {
+        size_t                       nbd3,
+        int                          n_split,
+        float *         __restrict__ part) {
     constexpr int D_PAD   = HEAD_DIM + 8;
     constexpr int D_PER_T = HEAD_DIM / 8;
 
@@ -295,7 +311,10 @@ static __global__ void __launch_bounds__(128) qsa_gqa_transposed_attn_kernel(
     __shared__ float smem_part[4][16][8];
     __shared__ float smem_s[16][8];
 
-    const int tok_global = blockIdx.x;
+    // with n_split > 1 a token's cells are cut into n_split chunks of whole groups of 8, one block each; the blocks leave
+    // their unnormalized sums in part and qsa_merge_splits_kernel puts them together
+    const int tok_global = blockIdx.x / n_split;
+    const int split      = blockIdx.x % n_split;
     const int h_kv       = blockIdx.y;
     const int gqa_grp    = blockIdx.z;
     const int stream_id  = nt_per_stream > 0 ? (tok_global / nt_per_stream) : 0;
@@ -332,12 +351,16 @@ static __global__ void __launch_bounds__(128) qsa_gqa_transposed_attn_kernel(
     const char * k_base = k + (size_t) h_kv * nbk2 + (size_t) stream_id * nbk3;
     const char * v_base = v + (size_t) h_kv * nbv2 + (size_t) stream_id * nbv3;
 
-    for (int s0 = 0; s0 < n_sel; s0 += 8) {
+    const int chunk   = ((n_sel + n_split - 1) / n_split + 7) / 8 * 8;
+    const int s_begin = split * chunk;
+    const int s_end   = min(n_sel, s_begin + chunk);
+
+    for (int s0 = s_begin; s0 < s_end; s0 += 8) {
         int32_t c_idx[8];
         int valid_cols = 0;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const int32_t ci = (s0 + j < n_sel) ? cells_row[s0 + j] : -1;
+            const int32_t ci = (s0 + j < s_end) ? cells_row[s0 + j] : -1;
             c_idx[j] = ci;
             if (ci >= 0) {
                 ++valid_cols;
@@ -442,6 +465,22 @@ static __global__ void __launch_bounds__(128) qsa_gqa_transposed_attn_kernel(
         __syncthreads();
     }
 
+    if (n_split > 1) {
+        // [tok_global][split][head][HEAD_DIM + 2]: the weighted values, then the running max and the sum of weights
+        if (my_h < hq_valid) {
+            float * p = part + (((size_t) tok_global * n_split + split) * n_head_q + (hq_base + my_h)) * (HEAD_DIM + 2);
+            #pragma unroll
+            for (int d = 0; d < D_PER_T; ++d) {
+                p[my_d0 + d] = o_reg[d];
+            }
+            if (my_d0 == 0) {
+                p[HEAD_DIM + 0] = m_i;
+                p[HEAD_DIM + 1] = l_i;
+            }
+        }
+        return;
+    }
+
     if (my_h < hq_valid) {
         const float inv_l = l_i > 0.0f ? (1.0f / l_i) : 0.0f;
         // Note: flash_attn_ext output layout in ggml is [D, n_head_q, nt_local, n_stream]
@@ -453,10 +492,54 @@ static __global__ void __launch_bounds__(128) qsa_gqa_transposed_attn_kernel(
     }
 }
 
+// One block per (token, query head): the chunks' sums scaled to the largest max, as one softmax over all the cells.
+template <int HEAD_DIM>
+static __global__ void qsa_merge_splits_kernel(
+        const float * __restrict__ part,
+        float *       __restrict__ dst,
+        int                        n_split,
+        int                        n_head_q,
+        int                        nt_per_stream,
+        size_t                     nbd1,
+        size_t                     nbd2,
+        size_t                     nbd3) {
+    const int tok_global = blockIdx.x;
+    const int h          = blockIdx.y;
+    const int stream_id  = tok_global / nt_per_stream;
+    const int tok_local  = tok_global % nt_per_stream;
+    const float * p0 = part + ((size_t) tok_global * n_split * n_head_q + h) * (HEAD_DIM + 2);
+    const size_t  ps = (size_t) n_head_q * (HEAD_DIM + 2);   // from one chunk to the next
+
+    float m = -INFINITY;
+    for (int s = 0; s < n_split; ++s) {
+        m = fmaxf(m, p0[s * ps + HEAD_DIM]);
+    }
+    float l = 0.0f;
+    for (int s = 0; s < n_split; ++s) {
+        const float ms = p0[s * ps + HEAD_DIM];
+        if (isfinite(ms)) {
+            l += expf(ms - m) * p0[s * ps + HEAD_DIM + 1];
+        }
+    }
+    const float inv_l = l > 0.0f ? (1.0f / l) : 0.0f;
+    float * out_row = (float *)((char *) dst + (size_t) h * nbd1 + (size_t) tok_local * nbd2 + (size_t) stream_id * nbd3);
+    for (int d = threadIdx.x; d < HEAD_DIM; d += blockDim.x) {
+        float o = 0.0f;
+        for (int s = 0; s < n_split; ++s) {
+            const float ms = p0[s * ps + HEAD_DIM];
+            if (isfinite(ms)) {
+                o += expf(ms - m) * p0[s * ps + d];
+            }
+        }
+        out_row[d] = o * inv_l;
+    }
+}
+
 template <ggml_type kv_type, int HEAD_DIM>
 static void launch_qsa_dim(
-        cudaStream_t stream, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v,
+        ggml_backend_cuda_context & ctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v,
         const ggml_tensor * sel_cells, ggml_tensor * dst, float scale) {
+    cudaStream_t stream = ctx.stream();
     const int nt_local  = (int) q->ne[1];
     const int n_head_q  = (int) q->ne[2];
     const int n_stream  = (int) q->ne[3];
@@ -466,7 +549,20 @@ static void launch_qsa_dim(
     const int gqa_ratio = n_head_q / n_head_kv;
     const int gqa_grps  = (gqa_ratio + 15) / 16;
 
-    const dim3 grid(nt_total, n_head_kv, gqa_grps);
+    // A reply token has one block per KV head group: on its own it would walk every picked cell on a few of the GPU's
+    // SMs. Too few blocks for two per SM: the cells are cut into chunks of at least 64 (8 groups), one block each.
+    const int nsm    = ggml_cuda_info().devices[ctx.device].nsm;
+    const int blocks = nt_total * n_head_kv * gqa_grps;
+    int n_split = 1;
+    if (blocks < 2 * nsm) {
+        n_split = std::max(1, std::min((2 * nsm + blocks - 1) / blocks, n_sel / 64));
+    }
+    ggml_cuda_pool_alloc<float> part(ctx.pool());
+    if (n_split > 1) {
+        part.alloc((size_t) nt_total * n_split * n_head_q * (HEAD_DIM + 2));
+    }
+
+    const dim3 grid(nt_total * n_split, n_head_kv, gqa_grps);
     const dim3 blk(32, 4, 1);
     qsa_gqa_transposed_attn_kernel<kv_type, kv_type, HEAD_DIM><<<grid, blk, 0, stream>>>(
         (const float *) q->data, (const char *) k->data, (const char *) v->data,
@@ -476,7 +572,12 @@ static void launch_qsa_dim(
         k->nb[1], k->nb[2], k->nb[3],
         v->nb[1], v->nb[2], v->nb[3],
         (int64_t)(sel_cells->nb[1] / sizeof(int32_t)),
-        dst->nb[1], dst->nb[2], dst->nb[3]);
+        dst->nb[1], dst->nb[2], dst->nb[3],
+        n_split, n_split > 1 ? part.get() : nullptr);
+    if (n_split > 1) {
+        qsa_merge_splits_kernel<HEAD_DIM><<<dim3(nt_total, n_head_q, 1), dim3(std::min(HEAD_DIM, 128), 1, 1), 0, stream>>>(
+            part.get(), (float *) dst->data, n_split, n_head_q, nt_local, dst->nb[1], dst->nb[2], dst->nb[3]);
+    }
 }
 
 bool ggml_cuda_qsa_sparse_attn_supported(
@@ -515,28 +616,27 @@ void ggml_cuda_qsa_sparse_attn(
         const ggml_tensor *         sel_cells,
         ggml_tensor *               dst,
         float                       scale) {
-    cudaStream_t stream = ctx.stream();
     const int D = (int) q->ne[0];
     switch (k->type) {
         case GGML_TYPE_F16:
-            if      (D ==  64) { launch_qsa_dim<GGML_TYPE_F16,  64>(stream, q, k, v, sel_cells, dst, scale); }
-            else if (D == 128) { launch_qsa_dim<GGML_TYPE_F16, 128>(stream, q, k, v, sel_cells, dst, scale); }
-            else               { launch_qsa_dim<GGML_TYPE_F16, 256>(stream, q, k, v, sel_cells, dst, scale); }
+            if      (D ==  64) { launch_qsa_dim<GGML_TYPE_F16, 64>(ctx, q, k, v, sel_cells, dst, scale); }
+            else if (D == 128) { launch_qsa_dim<GGML_TYPE_F16, 128>(ctx, q, k, v, sel_cells, dst, scale); }
+            else               { launch_qsa_dim<GGML_TYPE_F16, 256>(ctx, q, k, v, sel_cells, dst, scale); }
             break;
         case GGML_TYPE_BF16:
-            if      (D ==  64) { launch_qsa_dim<GGML_TYPE_BF16,  64>(stream, q, k, v, sel_cells, dst, scale); }
-            else if (D == 128) { launch_qsa_dim<GGML_TYPE_BF16, 128>(stream, q, k, v, sel_cells, dst, scale); }
-            else               { launch_qsa_dim<GGML_TYPE_BF16, 256>(stream, q, k, v, sel_cells, dst, scale); }
+            if      (D ==  64) { launch_qsa_dim<GGML_TYPE_BF16, 64>(ctx, q, k, v, sel_cells, dst, scale); }
+            else if (D == 128) { launch_qsa_dim<GGML_TYPE_BF16, 128>(ctx, q, k, v, sel_cells, dst, scale); }
+            else               { launch_qsa_dim<GGML_TYPE_BF16, 256>(ctx, q, k, v, sel_cells, dst, scale); }
             break;
         case GGML_TYPE_Q8_0:
-            if      (D ==  64) { launch_qsa_dim<GGML_TYPE_Q8_0,  64>(stream, q, k, v, sel_cells, dst, scale); }
-            else if (D == 128) { launch_qsa_dim<GGML_TYPE_Q8_0, 128>(stream, q, k, v, sel_cells, dst, scale); }
-            else               { launch_qsa_dim<GGML_TYPE_Q8_0, 256>(stream, q, k, v, sel_cells, dst, scale); }
+            if      (D ==  64) { launch_qsa_dim<GGML_TYPE_Q8_0, 64>(ctx, q, k, v, sel_cells, dst, scale); }
+            else if (D == 128) { launch_qsa_dim<GGML_TYPE_Q8_0, 128>(ctx, q, k, v, sel_cells, dst, scale); }
+            else               { launch_qsa_dim<GGML_TYPE_Q8_0, 256>(ctx, q, k, v, sel_cells, dst, scale); }
             break;
         case GGML_TYPE_Q4_0:
-            if      (D ==  64) { launch_qsa_dim<GGML_TYPE_Q4_0,  64>(stream, q, k, v, sel_cells, dst, scale); }
-            else if (D == 128) { launch_qsa_dim<GGML_TYPE_Q4_0, 128>(stream, q, k, v, sel_cells, dst, scale); }
-            else               { launch_qsa_dim<GGML_TYPE_Q4_0, 256>(stream, q, k, v, sel_cells, dst, scale); }
+            if      (D ==  64) { launch_qsa_dim<GGML_TYPE_Q4_0, 64>(ctx, q, k, v, sel_cells, dst, scale); }
+            else if (D == 128) { launch_qsa_dim<GGML_TYPE_Q4_0, 128>(ctx, q, k, v, sel_cells, dst, scale); }
+            else               { launch_qsa_dim<GGML_TYPE_Q4_0, 256>(ctx, q, k, v, sel_cells, dst, scale); }
             break;
         default:
             GGML_ABORT("unsupported kv type in qsa_sparse_attn");
