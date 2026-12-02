@@ -38,8 +38,9 @@ namespace fs = std::filesystem;
 // The project's public web API key: it names the database, it is not a secret.
 static const char * STATS_URL = "https://firestore.googleapis.com/v1/projects/run-my-ai-5876c/databases/(default)/"
                                 "documents:commit?key=AIzaSyDN01Y9bvnKceKI0wbmnsexVyOdC5M1JBU";
-static const char * STATS_DOC = "projects/run-my-ai-5876c/databases/(default)/documents/engineStats/";
-// The website's update check: it counts one check (engine version and system) and answers with the release list.
+static const char * STATS_DOC = "projects/run-my-ai-5876c/databases/(default)/documents/engineRuns/";
+// The website's update check: it counts one check a day per install (install id, engine version, system) and answers
+// with the release list.
 static const char * CHECK_URL = "https://runmyai.org/api/releases";
 
 //
@@ -273,6 +274,23 @@ struct usage_stats_state {
 // Owned by the send thread too, so it stays valid when the thread outlives stop().
 static std::shared_ptr<usage_stats_state> g_state;
 
+// The install id: TOKENWING_INSTALL_ID (an app that starts the engine passes its own), else the one in [dir], made there on
+// first use (32 random hex characters, tied to nothing).
+static std::string install_id_in(const fs::path & dir) {
+    std::string install_id = env_str("TOKENWING_INSTALL_ID");
+    if (!is_install_id(install_id)) {
+        const fs::path id_file = dir / "install-id";
+        install_id = read_first_line(id_file);
+        if (!is_install_id(install_id)) {
+            install_id = random_chars("0123456789abcdef", 32);
+            if (!write_file(id_file, install_id)) {
+                throw std::runtime_error("cannot write the install id");
+            }
+        }
+    }
+    return install_id;
+}
+
 static void send_record(const std::shared_ptr<usage_stats_state> & st, const std::string & launcher,
                         const std::vector<std::string> & gpus) {
     const fs::path dir = os_state_dir();
@@ -291,17 +309,7 @@ static void send_record(const std::shared_ptr<usage_stats_state> & st, const std
         return; // today's record went out already
     }
 
-    std::string install_id = env_str("TOKENWING_INSTALL_ID");
-    if (!is_install_id(install_id)) {
-        const fs::path id_file = dir / "install-id";
-        install_id = read_first_line(id_file);
-        if (!is_install_id(install_id)) {
-            install_id = random_chars("0123456789abcdef", 32);
-            if (!write_file(id_file, install_id)) {
-                throw std::runtime_error("cannot write the install id");
-            }
-        }
-    }
+    const std::string install_id = install_id_in(dir);
 
     const std::string version = std::string(llama_version()) + " (build " + std::to_string(llama_build_number()) +
                                 ", commit " + llama_commit() + ")";
@@ -310,7 +318,7 @@ static void send_record(const std::shared_ptr<usage_stats_state> & st, const std
         gpu_values.push_back(str_value(cut(g, 120)));
     }
     json fields = {
-        { "v",             json{ { "integerValue", "1" } } },
+        { "v",             json{ { "integerValue", "2" } } },
         { "installId",     str_value(install_id) },
         { "day",           str_value(day) },
         { "engineVersion", str_value(cut(version, 80)) },
@@ -319,7 +327,8 @@ static void send_record(const std::shared_ptr<usage_stats_state> & st, const std
         { "gpus",          json{ { "arrayValue", json{ { "values", gpu_values } } } } },
         { "launcher",      str_value(launcher) },
     };
-    const std::string doc_id = random_chars("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", 20);
+    // one record per install, launcher and day: a second one the same day is refused (409) rather than counted twice
+    const std::string doc_id = day + "_" + launcher + "_" + install_id;
     json body = {
         { "writes", json::array({ json{
             { "update",           json{ { "name", STATS_DOC + doc_id }, { "fields", fields } } },
@@ -353,7 +362,7 @@ static void send_record(const std::shared_ptr<usage_stats_state> & st, const std
     if (!res) {
         throw std::runtime_error("request failed: " + httplib::to_string(res.error()));
     }
-    if (res->status != 200) {
+    if (res->status != 200 && res->status != 409) {
         throw std::runtime_error("HTTP " + std::to_string(res->status) + ": " + cut(res->body, 300));
     }
     write_file(day_file, day);
@@ -377,8 +386,8 @@ static std::string url_escape(const std::string & s) {
     return out;
 }
 
-// Asks the website's update check once a day, which counts this engine (its version and system, nothing that tells one
-// PC from another). Only for an engine started by hand: the app makes its own check. The answer is not used.
+// Asks the website's update check once a day, which counts this engine once a day (its install id, version and system).
+// Only for an engine started by hand: the app makes its own check. The answer is not used.
 static void send_update_check(const std::shared_ptr<usage_stats_state> & st) {
     const fs::path dir = os_state_dir();
     if (dir.empty()) {
@@ -392,6 +401,7 @@ static void send_update_check(const std::shared_ptr<usage_stats_state> & st) {
         return;
     }
     const std::string version = cut(std::string(llama_version()) + " " + llama_commit(), 40);
+    const std::string install_id = install_id_in(dir);
 
     // test only: ask another address (plain http allowed)
     std::string url = env_str("TOKENWING_UPDATE_URL");
@@ -410,7 +420,7 @@ static void send_update_check(const std::shared_ptr<usage_stats_state> & st) {
         }
         st->client = &cli;
     }
-    auto res = cli.Get(parts.path + "?repo=tokenwing&v=" + url_escape(version) + "&os=" + url_escape(os_kind()));
+    auto res = cli.Get(parts.path + "?repo=tokenwing&v=" + url_escape(version) + "&os=" + url_escape(os_kind()) + "&id=" + install_id);
     {
         std::lock_guard<std::mutex> lock(st->mutex);
         st->client = nullptr;
@@ -465,12 +475,12 @@ void server_usage_stats_start(const common_params & params) {
     }
 
     if (stats) {
-        SRV_INF("%s", "usage stats: one anonymous record a day (engine version, OS, CPU and GPU names); "
+        SRV_INF("%s", "usage stats: one anonymous record a day (random install id, engine version, OS, CPU and GPU names); "
                       "--no-stats or TOKENWING_NO_STATS=1 turns it off\n");
     }
     if (check) {
-        SRV_INF("%s", "update check: once a day the engine asks runmyai.org for the newest release (sends the engine "
-                      "version and system); TOKENWING_NO_UPDATE_CHECK=1 turns it off\n");
+        SRV_INF("%s", "update check: once a day the engine asks runmyai.org for the newest release (sends the random "
+                      "install id, the engine version and system); TOKENWING_NO_UPDATE_CHECK=1 turns it off\n");
     }
 
     g_state = std::make_shared<usage_stats_state>();

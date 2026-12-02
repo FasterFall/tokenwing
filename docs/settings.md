@@ -352,7 +352,7 @@ These are read once at start-up. The ones under "Test only" exist for tests: mos
 | `TOKENWING_INSTALL_ID` | 32 lowercase hex characters: the install id the usage record carries instead of the one in the state folder (an app that starts the engine passes its own); the state folder's id file is then not written. |
 | `TOKENWING_LAUNCHER` | Who started the engine, as the usage record names it (lowercase letters, digits and `-`, at most 32 characters; anything else counts as `direct`). Each value gets its own record a day. |
 | `TOKENWING_NO_STATS` | Any value other than empty or 0 turns the usage record off, like --no-stats. `DO_NOT_TRACK=1` does the same. |
-| `TOKENWING_NO_UPDATE_CHECK` | Any value other than empty or 0 turns off the daily update check: an engine started by hand (`TOKENWING_LAUNCHER` not set) asks runmyai.org once a day for the newest release, sending the engine version and the system; the site counts the checks, the engine shows nothing. `DO_NOT_TRACK=1` turns it off too; `--no-stats` does not. |
+| `TOKENWING_NO_UPDATE_CHECK` | Any value other than empty or 0 turns off the daily update check: an engine started by hand (`TOKENWING_LAUNCHER` not set) asks runmyai.org once a day for the newest release, sending the random install id, the engine version and the system; the site counts one check a day per install, the engine shows nothing. `DO_NOT_TRACK=1` turns it off too; `--no-stats` does not. |
 
 ### Measuring
 
