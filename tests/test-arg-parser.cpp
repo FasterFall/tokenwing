@@ -317,7 +317,11 @@ static void test(void) {
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
         assert(p.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
         assert(p.n_ubatch == 2048);
+#ifdef _WIN32
+        assert(p.moe_stream_prefill_fast == 0);   // off on Windows unless asked (common/arg.cpp)
+#else
         assert(p.moe_stream_prefill_fast == 1);
+#endif
         assert(p.moe_stream_layer_major == 1);
         assert(p.moe_stream_layer_major_batch == 32768);
         assert(p.moe_stream_wave_plan == 1);
