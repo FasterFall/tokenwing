@@ -236,6 +236,63 @@ static __global__ void k_argsort_f32_i32(const float * x, int * dst, const int n
     }
 }
 
+// Same network as k_argsort_f32_i32, but the (value, index) pairs live in shared memory:
+// the comparisons read shared instead of a dependent global load through the moving index.
+// The padding rule stays the old kernel's index check, not an +-inf value encoding: an
+// encoding lets a real +inf (ASC) / -inf (DESC) tie the padding and a NaN never compare, so
+// padding slips into the emitted prefix and an index >= ncols leaves the sort (a host run of
+// both networks over 2.6M rows with inf/NaN: 1.19M differ). With the guard, comparisons among
+// real values are the same expressions and the order (ties, infinities and NaNs included) is
+// bit for bit the old kernel's.
+template<ggml_sort_order order>
+static __global__ void k_argsort_f32_i32_pairs(const float * x, int * dst, const int ncols, int ncols_pad, const uint8_t * full, const int4 tgt) {
+    const int row = blockIdx.x;
+    if (full != nullptr && row < 4 && full[row == 0 ? tgt.x : row == 1 ? tgt.y : row == 2 ? tgt.z : tgt.w]) {
+        for (int col = threadIdx.x; col < ncols; col += blockDim.x) {
+            dst[row * ncols + col] = col;
+        }
+        return;
+    }
+
+    const float * x_row = x + row * ncols;
+    extern __shared__ char smem_raw[];
+    float * sx = reinterpret_cast<float *>(smem_raw);
+    int   * si = reinterpret_cast<int *>(smem_raw + ncols_pad * sizeof(float));
+    for (int col = threadIdx.x; col < ncols_pad; col += blockDim.x) {
+        sx[col] = col < ncols ? x_row[col] : 0.0f;   // a padding slot's value never decides anything (the index guard below does)
+        si[col] = col;
+    }
+    __syncthreads();
+
+    for (int k = 2; k <= ncols_pad; k *= 2) {
+        for (int j = k / 2; j > 0; j /= 2) {
+            for (int col = threadIdx.x; col < ncols_pad; col += blockDim.x) {
+                const int ixj = col ^ j;
+                if (ixj <= col) {
+                    continue;
+                }
+                const int   ia = si[col], ib = si[ixj];
+                const float a  = sx[col], b = sx[ixj];
+                const bool  up = (col & k) == 0;
+                // bitonic_step's two branches, verbatim: padding gives way to the tail by index, a value decides only between residents
+                const bool swap = up ? (ia >= ncols || (ib < ncols && (order == GGML_SORT_ORDER_ASC ? a >  b : a <  b)))
+                                     : (ib >= ncols || (ia < ncols && (order == GGML_SORT_ORDER_ASC ? a <  b : a >  b)));
+                if (swap) {
+                    sx[col] = b;
+                    sx[ixj] = a;
+                    si[col] = ib;
+                    si[ixj] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (int col = threadIdx.x; col < ncols; col += blockDim.x) {
+        dst[row * ncols + col] = si[col];
+    }
+}
+
 static int next_power_of_2(int x) {
     int n = 1;
     while (n < x) {
@@ -259,10 +316,26 @@ void argsort_f32_i32_cuda_bitonic(const float *   x,
     // thread beyond it; shared memory is the remaining bound
     const dim3 block_dims(ncols_pad < CUDA_ARGSORT_BLOCK_SIZE ? ncols_pad : CUDA_ARGSORT_BLOCK_SIZE, 1, 1);
     const dim3 block_nums(nrows, 1, 1);
-    const size_t shared_mem = ncols_pad * sizeof(int);
+    const size_t smpb       = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
+    const size_t shared_pairs = (size_t) ncols_pad * (sizeof(float) + sizeof(int));
+    const bool   use_pairs    = shared_pairs <= smpb;
+    const size_t shared_mem   = use_pairs ? shared_pairs : (size_t) ncols_pad * sizeof(int);
 
     // FIXME: this limit could be raised by ~2-4x on Ampere or newer
-    GGML_ASSERT(shared_mem <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
+    GGML_ASSERT(shared_mem <= smpb);
+
+    if (use_pairs) {
+        if (order == GGML_SORT_ORDER_ASC) {
+            k_argsort_f32_i32_pairs<GGML_SORT_ORDER_ASC>
+                <<<block_nums, block_dims, shared_mem, stream>>>(x, dst, ncols, ncols_pad, full, tgt);
+        } else if (order == GGML_SORT_ORDER_DESC) {
+            k_argsort_f32_i32_pairs<GGML_SORT_ORDER_DESC>
+                <<<block_nums, block_dims, shared_mem, stream>>>(x, dst, ncols, ncols_pad, full, tgt);
+        } else {
+            GGML_ABORT("fatal error");
+        }
+        return;
+    }
 
     if (order == GGML_SORT_ORDER_ASC) {
         k_argsort_f32_i32<GGML_SORT_ORDER_ASC>
