@@ -11431,6 +11431,14 @@ bool llama_moe_stream::win_move_room(llama_moe_stream_layer & A, int32_t a, llam
     if (t < 0 && T.n_slots >= T.cap) {
         return false;
     }
+    // The window never grows a layer past the pools' start size: a call's wave coverage is capped at the start size by design
+    // (win_cover, "never past the start size"), so a raise there only creeps into new arena territory - and on a THP machine
+    // that territory can never be handed back (slot pages share 2 MiB folios with their neighbours, so switching a slot off
+    // returns no RAM). Room moves then take residents and holes instead; the pools' footprint stays inside what RAM holds
+    // (2026-12: the 32k window prompt's ~8,000 raises, +7 GiB of unfreeable territory, the swap storm that froze the call)
+    if (t < 0 && (T.n_slots >= n_slots || (el_on && el_ram_growth_slots() <= 0))) {
+        return false;
+    }
     // T's memory first (the slot, or the raised zero block's slices) - a refusal moves no room
     if (t >= 0) {
         if (!win_commit_slot(T, t)) {
@@ -21559,6 +21567,26 @@ static int64_t el_meminfo_bytes(const char * key) {
     return v;
 }
 
+// This process's pages in swap (VmSwap of /proc/self/status; -1 when it cannot be read). The pools' own swap: the kernel pushing
+// pool pages out raises MemAvailable again, so the available number alone never sees how much the pools have really grown - the
+// growth bound pays this back (a pool page in swap is the pool's data all the same, and a future read of it is a swap-in stall)
+static int64_t el_own_swap_bytes() {
+    FILE * f = fopen("/proc/self/status", "r");
+    if (!f) {
+        return -1;
+    }
+    char line[256];
+    int64_t v = -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "VmSwap:", 7) == 0) {
+            v = (int64_t) strtoll(line + 7, nullptr, 10)*1024;
+            break;
+        }
+    }
+    fclose(f);
+    return v;
+}
+
 // The memory the other programs hold, in bytes: every page some program other than this process keeps for itself, in RAM or pushed
 // out to swap. INT64_MIN when it cannot be read. The OS layer for elastic RAM's one question: did the other programs' need for memory
 // change?
@@ -21793,6 +21821,7 @@ static int64_t el_meminfo_bytes(const char * key) {
     if (strcmp(key, "MemAvailable") == 0 || strcmp(key, "MemFree") == 0) { return (int64_t) ms.ullAvailPhys; }
     return -1;
 }
+static int64_t el_own_swap_bytes() { return -1; }   // (the Windows bound works on the commit rooms, which see the pagefile)
 // Windows: the system's commit charge less this process's private commit - what programs hold in RAM or in the pagefile. The
 // memory in use less our working set fell 1.9 GB on a quiet PC while the pools filled (Windows moves idle programs' pages out to make
 // room), read as a release; the commit charge does not change when pages move to the pagefile, and our commit (the pools, the
@@ -21902,6 +21931,7 @@ static int el_read_swap_kind(std::string & desc) {
 static std::string el_cgroup_dir() { return ""; }
 static int64_t el_cgroup_room(const std::string & cg) { GGML_UNUSED(cg); return INT64_MAX; }
 static int64_t el_own_anon_huge_mib() { return -1; }
+static int64_t el_own_swap_bytes() { return -1; }   // (no swap accounting here; the room alone decides)
 static bool el_os_release_pages(void * p, size_t n, bool decommit_win) {
     GGML_UNUSED(decommit_win);
     const size_t pg = os_page_size();
@@ -21930,6 +21960,7 @@ static int el_read_swap_kind(std::string & desc) { desc = "not read on this syst
 static std::string el_cgroup_dir() { return ""; }
 static int64_t el_cgroup_room(const std::string & cg) { GGML_UNUSED(cg); return INT64_MAX; }
 static int64_t el_own_anon_huge_mib() { return -1; }
+static int64_t el_own_swap_bytes() { return -1; }
 static bool el_os_release_pages(void * p, size_t n, bool decommit_win) {
     GGML_UNUSED(decommit_win); GGML_UNUSED(p); GGML_UNUSED(n); return false; }
 static void el_os_zero_unreturned(void * p, size_t n) { memset(p, 0, n); }
@@ -23001,10 +23032,54 @@ void llama_moe_stream::el_lower_zero(llama_moe_stream_layer & sl) {
     }
 }
 
+// mtx held: the slots the pools may still switch on without pushing their DATA footprint (resident or in swap) past the live
+// room beside keep-free, one follow step held back for the pressure machinery. The available number alone cannot see the growth:
+// a fresh empty slot costs nothing until its read lands, and the kernel's own swap-out of pool pages raises MemAvailable again -
+// so the bound counts the slots that hold data and pays the pools' own swap back. On a THP machine it is the only defence that
+// works: a slot's pages sit in 2 MiB folios shared with their neighbours, so switching a slot off returns no RAM and a give-back
+// cannot contract what the pools have touched - the overcommit must therefore never be created (the 32k window prompt: thousands
+// of zero-block raises, +12 GiB of new territory, the swap storm that froze the call)
+int64_t llama_moe_stream::el_ram_growth_slots() {
+    if (il_of_moe.empty() || el_test_keep_skip) {
+        return INT64_MAX;
+    }
+    const int64_t blk = (int64_t) layers[il_of_moe[0]]->block_bytes;
+    const int64_t room = el_room();
+    if (blk <= 0 || room < 0) {
+        return INT64_MAX;   // (not readable: keep the old behaviour)
+    }
+    int64_t footprint = 0, plan = 0;
+    for (const int32_t il2 : il_of_moe) {
+        const auto & s2 = *layers[il2];
+        plan += (int64_t) n_slots*(int64_t) s2.block_bytes;
+        for (uint32_t t = 0; t < s2.n_slots; t++) {
+            if (!s2.slot_off[t] && (s2.slot_state[t] != MOE_STREAM_SLOT_EMPTY || s2.el_res[t] != 0 || s2.el_land[t])) {
+                footprint += (int64_t) s2.block_bytes;
+            }
+        }
+    }
+    const int64_t swap_b = el_own_swap_bytes();
+    const int64_t extra  = footprint - plan;
+    const int64_t budget = room - (swap_b > 0 ? swap_b : 0) - p1.ram_margin - el_step;
+    return std::max<int64_t>(0, (budget - extra)/blk + 1);
+}
+
 // mtx held: switch on up to n slots - the switched-off holes below the zero block first (lowest index), then, at a boundary only,
 // by raising the zero block. Returns the slots switched on.
 int64_t llama_moe_stream::el_grow_layer(llama_moe_stream_layer & sl, int64_t n, bool boundary) {
     n = std::min<int64_t>(n, (int64_t) el_ceil(sl) - (int64_t) sl.share);
+    if (n > 0 && el_on) {
+        const int64_t grow_n = std::min<int64_t>(n, el_ram_growth_slots());
+        if (grow_n < n) {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                fprintf(stderr, "llama_moe_stream: elastic RAM: growth held at the RAM bound (the pools hold their room beside keep-free)"
+                        " - reads come from the sidecar until it returns\n");
+            }
+        }
+        n = grow_n;
+    }
     int64_t got = 0;
     for (int32_t s = 0; s < (int32_t) sl.n_slots && got < n; s++) {
         if (sl.slot_off[s]) {
