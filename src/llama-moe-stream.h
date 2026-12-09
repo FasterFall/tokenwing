@@ -1843,6 +1843,7 @@ struct llama_moe_stream {
     void     el_short(int64_t bytes, int reason, int64_t allowed = -1);   // elastic RAM thread, no lock: `bytes` go back - our empty slots first, then our filled ones
     int64_t  el_n_refill_val = 0;                  // idle refills by the decayed value (after the dropped list)
     bool     el_give_empty = false;                // mtx: el_give / el_drop_layer take switched-on EMPTY slots only (empties first)
+    int64_t  el_ram_growth_slots();                // mtx: slots the pools may still switch on within the live room (footprint - plan vs room-swap-margin)
     // The safety net: the engine never gives back below min= (opts min=SIZE; auto: an eighth of a layer's experts, at most 35 % of the
     // start size, and never under the built-in floor 2k + 4 per layer)
     int64_t  el_min_opt = -1;                      // -1 = auto
