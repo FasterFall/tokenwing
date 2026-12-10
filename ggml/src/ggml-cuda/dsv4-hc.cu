@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "dsv4-hc.cuh"
+#include "mmvq.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -100,7 +101,11 @@ static __global__ void dsv4_hc_comb_f32(
     }
 }
 
-template <bool gated>
+// q8_1: also write the shared q8_1 copy of the output row that a matvec on it reads (the GGML_FUSE_TAG_Q8_1
+// mix, decode graphs). The same float steps as quantize_q8_1, element per thread (see scale_silu_q8_1_f32:
+// the copy must be the same bits the consumer would have made). The caller's shape rule makes every warp
+// cover exactly one aligned 32-value block of the contiguous row.
+template <bool gated, bool q8>
 static __global__ void dsv4_hc_pre_f32(
         const float * x,
         const float * weights,
@@ -116,7 +121,8 @@ static __global__ void dsv4_hc_pre_f32(
         int64_t sw2,
         int64_t sd0,
         int64_t sd1,
-        float   scale) {
+        float   scale,
+        block_q8_1 * y) {
     ggml_cuda_pdl_lc();
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t nr = n_embd * n_tokens;
@@ -142,7 +148,29 @@ static __global__ void dsv4_hc_pre_f32(
         sum += xv * wv;
     }
 
-    dst[i0*sd0 + it*sd1] = scale * sum;
+    const float out = scale * sum;
+    dst[i0*sd0 + it*sd1] = out;
+
+    if constexpr (q8) {
+        float amax = fabsf(out);
+        float ssum = out;
+
+        amax = warp_reduce_max<QK8_1>(amax);
+        ssum = warp_reduce_sum<QK8_1>(ssum);
+
+        const float  d = amax / 127.0f;
+        const int8_t qq = amax == 0.0f ? 0 : roundf(out / d);
+
+        const int64_t ib  = ir / QK8_1;
+        const int64_t iqs = ir % QK8_1;
+        y[ib].qs[iqs] = qq;
+
+        if (iqs > 0) {
+            return;
+        }
+
+        y[ib].ds = make_half2(d, ssum);
+    }
 }
 
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
@@ -270,14 +298,38 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    auto kernel = gated ? dsv4_hc_pre_f32<true> : dsv4_hc_pre_f32<false>;
+    // the tagged mix (the model's GGML_FUSE_TAG_Q8_1): write the row's shared q8_1 copy here too, so the decode
+    // matvecs on it find it instead of each quantizing it. Whole warps only (the row is a multiple of the block),
+    // one contiguous row (a decode graph), the share on and stream 0 - the same rules the norm / scale-silu writers use.
+    block_q8_1 * y = nullptr;
+    const int32_t tag = dst->op_params[GGML_FUSE_TAG_PARAM];
+    if (gated && n_tokens == 1 && nr % block_size == 0 && n_embd % MATRIX_ROW_PADDING == 0 &&
+            ggml_is_contiguous(dst) && ((uintptr_t) dst->data & 15) == 0 &&
+            (tag & GGML_FUSE_TAG_MASK) == GGML_FUSE_TAG_MAGIC && (tag & GGML_FUSE_TAG_Q8_1) &&
+            ctx.q8_1_share.active && ctx.curr_stream_no == 0) {
+        y = (block_q8_1 *) ggml_cuda_q8_1_share_claim(ctx, dst);
+    }
+
+    if (y != nullptr) {
+        auto kernel = dsv4_hc_pre_f32<true, true>;
+        ggml_cuda_kernel_launch(kernel, launch_params,
+                (const float *) x->data, (const float *) weights->data, (float *) dst->data,
+                n_embd, hc, n_tokens,
+                nbx0 / sizeof(float), nbx1 / sizeof(float), nbx2 / sizeof(float),
+                nbw0 / sizeof(float), nbw1 / sizeof(float), nbw2 / sizeof(float),
+                nbd0 / sizeof(float), nbd1 / sizeof(float),
+                scale, y);
+        return;
+    }
+
+    auto kernel = gated ? dsv4_hc_pre_f32<true, false> : dsv4_hc_pre_f32<false, false>;
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const float *) x->data, (const float *) weights->data, (float *) dst->data,
             n_embd, hc, n_tokens,
             nbx0 / sizeof(float), nbx1 / sizeof(float), nbx2 / sizeof(float),
             nbw0 / sizeof(float), nbw1 / sizeof(float), nbw2 / sizeof(float),
             nbd0 / sizeof(float), nbd1 / sizeof(float),
-            scale);
+            scale, nullptr);
 }
 
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,

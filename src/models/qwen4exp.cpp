@@ -412,6 +412,11 @@ llama_model_qwen4exp::graph::build_hc_mix(
                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
                 ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), 1.0f / (float) hc);
         res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
+        // the same q8_1 umbrella as the mix's norm: the CUDA pre op also writes the mixed row's shared q8_1 copy,
+        // the input of the decode matvecs on it (they quantize the same bits themselves otherwise)
+        if (mstream && mstream->p1.gpu_share_q8) {
+            qwen4exp_fuse_tag(mixed, GGML_FUSE_TAG_Q8_1);
+        }
     } else {
         ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
         gated = ggml_reshape_3d(ctx0, gated, n_embd, hc, nt);
