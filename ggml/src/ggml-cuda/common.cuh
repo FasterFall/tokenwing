@@ -1509,7 +1509,7 @@ struct ggml_cuda_stream_context {
 // switch: ggml_backend_cuda_set_share_q8_1(). Valid only inside one graph compute on the main stream; the buffers are
 // kept for the context's lifetime because captured CUDA graphs refer to them.
 struct ggml_cuda_q8_1_share {
-    static constexpr int N_ENTRIES = 4;
+    static constexpr int N_ENTRIES = 8;   // five q8_1 producers live per layer at decode (norm rows, scale-silu, the pre op, the two gated rows)
 
     struct entry {
         const ggml_tensor * src1 = nullptr;   // nullptr = empty
