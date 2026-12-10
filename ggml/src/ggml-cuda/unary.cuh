@@ -99,6 +99,9 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
 bool ggml_cuda_unary_mul_q8_shape_ok(const ggml_tensor * unary_node, const ggml_tensor * mul_node, const ggml_tensor * mm_src1);
 
 
+// SIGMOID and the SCALE reading it as one kernel: F32, contiguous, the same float steps as the two ops (the caller checked)
+void ggml_cuda_op_sigmoid_scale(ggml_backend_cuda_context & ctx, ggml_tensor * sigmoid_node, ggml_tensor * scale_node);
+
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 
 // SCALE (x*scale + bias) and the UNARY SILU on its output as one kernel: F32, contiguous, the same float steps as the two ops;

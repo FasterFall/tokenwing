@@ -4199,6 +4199,29 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return true;
     }
 
+    // SIGMOID and the SCALE reading it (qwen4exp's hc combine weight w = 2*sigmoid(inject) when the
+    // SCALE -> SIGMOID -> SCALE -> DSV4_HC_POST chain does not line up): one kernel, the same float steps
+    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_SCALE
+     && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_SIGMOID) {
+        const ggml_tensor * sigmoid = cgraph->nodes[node_idx];
+        const ggml_tensor * scale   = cgraph->nodes[node_idx+1];
+
+        if (ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID) {
+            return false;
+        }
+
+        // the fused kernel is F32 and reads / writes dense
+        if (sigmoid->src[0]->type != GGML_TYPE_F32 || sigmoid->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32) {
+            return false;
+        }
+        if (!ggml_is_contiguous(sigmoid->src[0]) || !ggml_is_contiguous(sigmoid) || !ggml_is_contiguous(scale)) {
+            return false;
+        }
+
+        // with no bias, scale*x is the whole scale step and its rounding cannot differ from the separate kernel
+        return ggml_get_op_params_f32(scale, 1) == 0.0f;
+    }
+
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_SQR
      && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_RELU) {
         const ggml_tensor * unary = cgraph->nodes[node_idx];
@@ -5263,6 +5286,12 @@ static int ggml_cuda_try_fuse(
             }
         }
         ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1], mm_src1);
+        return 1;
+    }
+
+    // a SIGMOID and the SCALE reading it, in one kernel (same float steps; the rule is in ggml_cuda_can_fuse)
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_sigmoid_scale(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
     }
 
