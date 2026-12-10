@@ -196,6 +196,9 @@ struct llama_moe_stream_p1 {
     int64_t     vram_growth = 0;    // --moe-stream-vram-growth: the fit's reserve for lazy allocations; 0 = derived
     bool        mtp_on_pool_dev = false;   // --spec-type draft-mtp loads NextN on the pool's GPU; ctx_dft is created after vx_setup
     int64_t     mtp_ctx_bytes   = 0;       // NextN KV/recurrent bytes ctx_dft allocates on the pool's GPU after vx_setup
+    int64_t     mtp_draft_weights = 0;     // the -md standalone MTP draft: its device weight bytes (0 = the embedded case,
+                                           // whose weights the weight walk already counted); also raises ctx_dft's
+                                           // compute reserve to 1 GiB: a second context, its own graphs and pinned ring
     std::string correction_file;   // --moe-stream-correction FILE: the trained correction of the router-trick guess, "" = off
     uint64_t    correction_base = 0, correction_size = 0;   // the file is the `size` bytes at `base` of correction_file (the word `model`: data appended to the model file); 0 = the whole file
     bool        correction_build = false;      // the correction resolved to nothing and can be fitted by the run (a raw model file, or the word `auto`): llama_moe_stream gets a builder

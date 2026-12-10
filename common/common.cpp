@@ -1978,6 +1978,10 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.moe_stream_oracle_lead      = params.moe_stream_oracle_lead;
     mparams.quant_plugin                = params.quant_plugin.empty() ? NULL : params.quant_plugin.c_str();
     mparams.load_mtp                    = std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    // the -md MTP draft file, so a --moe-stream target load can reserve its VRAM before sizing the pools
+    // (the draft's own load sees n_layer_nextn > 0 in its file and keeps the embedded accounting instead)
+    mparams.mtp_draft_file              = mparams.load_mtp && params.speculative.has_dft() && !params.speculative.draft.mparams.path.empty()
+                                        ? params.speculative.draft.mparams.path.c_str() : nullptr;
 
     return mparams;
 }

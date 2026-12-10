@@ -633,6 +633,10 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        const char * mtp_draft_file; // the -md MTP draft GGUF: --moe-stream's VRAM fit reserves its weights and
+                                     // its draft-context bytes up front, so the streamed pools and the whole-layer
+                                     // budget are sized AFTER the draft (NULL = none; the embedded-nextn case needs
+                                     // nothing here - its block is part of this model's own weight walk)
     };
 
     // What a server keeps in RAM next to the engine, for the engine's RAM plan: its context snapshots
