@@ -91,7 +91,13 @@ void ggml_cuda_op_geglu_quick(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node);
+void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node,
+                            const ggml_tensor * mm_src1);
+
+// the unary_mul q8_1 writer's shape rule: the MUL's output is one contiguous F32 row, unpadded, read by a quantized
+// matvec as itself or as a reshape view (mm_src1) covering the whole row
+bool ggml_cuda_unary_mul_q8_shape_ok(const ggml_tensor * unary_node, const ggml_tensor * mul_node, const ggml_tensor * mm_src1);
+
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 

@@ -5244,7 +5244,25 @@ static int ggml_cuda_try_fuse(
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
-        ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        // a gated UNARY the model's builder tagged (GGML_FUSE_TAG_Q8_1, qwen4exp's attention / linear-attention output
+        // gate): when the MUL's output row feeds a quantized matvec within the next nodes (wo / ssm_out), the fused kernel
+        // also writes that matvec's shared q8_1 copy (the float output as before: every other reader keeps it)
+        const ggml_tensor * mm_src1 = nullptr;
+        if ((node->op_params[GGML_FUSE_TAG_PARAM] & GGML_FUSE_TAG_MASK) == GGML_FUSE_TAG_MAGIC &&
+                (node->op_params[GGML_FUSE_TAG_PARAM] & GGML_FUSE_TAG_Q8_1) && cuda_ctx->q8_1_share.active &&
+                cuda_ctx->curr_stream_no == 0) {
+            const ggml_tensor * out = cgraph->nodes[i + 1];
+            for (int j = i + 2; j < cgraph->n_nodes && j < i + 18 && mm_src1 == nullptr; j++) {
+                const ggml_tensor * t = cgraph->nodes[j];
+                if (t->op == GGML_OP_MUL_MAT && t->src[1] != nullptr && ggml_is_quantized(t->src[0]->type) &&
+                        !ggml_cuda_is_ext_type(t->src[0]->type) &&
+                        (t->src[1] == out || t->src[1]->view_src == out) &&
+                        ggml_cuda_unary_mul_q8_shape_ok(node, out, t->src[1])) {
+                    mm_src1 = t->src[1];
+                }
+            }
+        }
+        ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1], mm_src1);
         return 1;
     }
 

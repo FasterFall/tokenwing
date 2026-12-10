@@ -933,6 +933,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
     // the one numerical difference from Qwen3.5's GDN: sigmoid output gate, not silu
     ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
     ggml_tensor * gated = ggml_sigmoid(ctx0, gate);
+    // --moe-stream-gpu-share-q8: the fused CUDA sigmoid+mul also writes the gated row's shared q8_1 copy, the input of
+    // the ssm_out matvec (it would quantize the same bits itself otherwise)
+    if (mstream && mstream->p1.gpu_share_q8) {
+        qwen4exp_fuse_tag(gated, GGML_FUSE_TAG_Q8_1);
+    }
 
     return ggml_mul(ctx0, normalized, gated);
 }
@@ -1355,6 +1360,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(cur, "attn_pregate", il);
 
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+    // --moe-stream-gpu-share-q8: the fused CUDA sigmoid+mul also writes the gated row's shared q8_1 copy, the input of
+    // the wo matvec (it would quantize the same bits itself otherwise)
+    if (mstream && mstream->p1.gpu_share_q8) {
+        qwen4exp_fuse_tag(gate_sigmoid, GGML_FUSE_TAG_Q8_1);
+    }
     cb(gate_sigmoid, "gate_sigmoid", il);
 
     cur = ggml_mul(ctx0, cur, gate_sigmoid);

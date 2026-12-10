@@ -826,7 +826,94 @@ void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scal
     ggml_cuda_kernel_launch(scale_silu_f32, launch_params, (const float *) src0->data, (float *) silu_node->data, scale, bias, k);
 }
 
-void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
+// the gated unary of a fused unary+mul, one row, also writing the q8_1 copy a quantized matvec on the MUL output reads:
+// the same float steps as the plain fused kernel (op(x) * g at the same element offsets) and as quantize_q8_1 for the
+// quantization (one value per thread, the warp reductions over its 32 values; see scale_silu_q8_1_f32)
+template <float (*op)(float)>
+static __global__ void unary_gated_q8_1_f32(const float * x, const float * g, float * dst, const int64_t k, const int64_t n,
+                                            const int64_t o0, const int64_t o1, const int64_t ne0, block_q8_1 * y) {
+    ggml_cuda_pdl_lc();
+    const int64_t i0 = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i0 >= ne0) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    float xi = 0.0f;
+    if (i0 < k) {
+        const int64_t j0 = (i0 / n) * o0 + (i0 % n);
+        const int64_t j1 = o0 == o1 ? j0 : (i0 / n) * o1 + (i0 % n);
+        xi = op(x[j0]) * g[j1];
+        dst[i0] = xi;
+    }
+
+    float amax = fabsf(xi);
+    float sum  = xi;
+
+    amax = warp_reduce_max<QK8_1>(amax);
+    sum  = warp_reduce_sum<QK8_1>(sum);
+
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+
+    const int64_t ib  = i0 / QK8_1;
+    const int64_t iqs = i0 % QK8_1;
+    y[ib].qs[iqs] = q;
+
+    if (iqs > 0) {
+        return;
+    }
+
+    y[ib].ds = make_half2(d, sum);
+}
+
+// the q8_1 writer's shape rule: the MUL output is one contiguous F32 row as the matvec after it reads it (the tensor
+// itself or its reshape as one row), unpadded (a multiple of the row padding: the copy needs no zero block), aligned;
+// the fused kernel's own operand rules (contiguous-1, dense element size, same shapes)
+bool ggml_cuda_unary_mul_q8_shape_ok(const ggml_tensor * unary_node, const ggml_tensor * mul_node, const ggml_tensor * mm_src1) {
+    const ggml_tensor * unary_src = unary_node->src[0];
+    const ggml_tensor * other_src = mul_node->src[0] == unary_node ? mul_node->src[1] : mul_node->src[0];
+    return unary_node->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32 && mm_src1->type == GGML_TYPE_F32 &&
+           unary_src->type == GGML_TYPE_F32 && other_src->type == GGML_TYPE_F32 &&
+           ggml_is_contiguous(mul_node) && ((uintptr_t) mul_node->data & 15) == 0 &&
+           mm_src1->data == mul_node->data && ggml_is_contiguous(mm_src1) &&
+           mm_src1->ne[0] == ggml_nelements(mul_node) && mm_src1->ne[1] == 1 && mm_src1->ne[2] == 1 && mm_src1->ne[3] == 1 &&
+           mm_src1->ne[0] % MATRIX_ROW_PADDING == 0 &&
+           ggml_is_contiguous_1(unary_src) && ggml_is_contiguous_1(other_src) && ggml_are_same_shape(unary_src, other_src) &&
+           unary_src->nb[0] == (int64_t) sizeof(float) && other_src->nb[0] == (int64_t) sizeof(float);
+}
+
+void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node,
+                            const ggml_tensor * mm_src1) {
+    if (mm_src1 != nullptr) {   // the tagged gate (try_fuse checked the shape rule): write the row's shared q8_1 copy too
+        const ggml_tensor * unary_src = unary_node->src[0];
+        const ggml_tensor * other_src = mul_node->src[0] == unary_node ? mul_node->src[1] : mul_node->src[0];
+        block_q8_1 * y   = (block_q8_1 *) ggml_cuda_q8_1_share_claim(ctx, mm_src1);
+        const int64_t ne0 = GGML_PAD(mm_src1->ne[0], MATRIX_ROW_PADDING);
+        const int64_t nb  = (ne0 + CUDA_QUANTIZE_BLOCK_SIZE - 1) / CUDA_QUANTIZE_BLOCK_SIZE;
+        const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params((dim3) nb, CUDA_QUANTIZE_BLOCK_SIZE, 0, ctx.stream());
+#define GGML_CUDA_UNARY_MUL_Q8_LAUNCH(OP) ggml_cuda_kernel_launch(unary_gated_q8_1_f32<OP>, lp, \
+            (const float *) unary_src->data, (const float *) other_src->data, (float *) mul_node->data, \
+            mm_src1->ne[0], unary_src->ne[0], unary_src->nb[1] / (int64_t) sizeof(float), other_src->nb[1] / (int64_t) sizeof(float), \
+            ne0, y)
+        switch (ggml_get_unary_op(unary_node)) {
+            case GGML_UNARY_OP_SILU:
+                GGML_CUDA_UNARY_MUL_Q8_LAUNCH(op_silu);
+                break;
+            case GGML_UNARY_OP_SIGMOID:
+                GGML_CUDA_UNARY_MUL_Q8_LAUNCH(op_sigmoid);
+                break;
+            case GGML_UNARY_OP_SOFTPLUS:
+                GGML_CUDA_UNARY_MUL_Q8_LAUNCH(op_softplus);
+                break;
+            default:
+                GGML_ABORT("Unsupported unary op for fused unary+mul with q8_1");
+        }
+#undef GGML_CUDA_UNARY_MUL_Q8_LAUNCH
+        return;
+    }
+
     switch (ggml_get_unary_op(unary_node)) {
         case GGML_UNARY_OP_SILU:
             ggml_cuda_op_unary_mul_impl<op_silu>(ctx, unary_node, mul_node);
