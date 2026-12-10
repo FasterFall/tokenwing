@@ -353,6 +353,8 @@ extern "C" {
         // being read from the model file. moe_stream points at the sidecar metadata
         // ("<sidecar>.json" of tokenwing-tools/experts/expert_repack.py) and is checked against the model file.
         const char * moe_stream;           // sidecar metadata path, NULL = disabled
+        int32_t      moe_stream_raw;       // with the word `model`: -1 = auto, a GGUF that is not a TokenWing model file is streamed from
+                                           //       itself (its expert slices, read in place, from the file that holds each tensor); 0 = refused as before; 1 = the same as -1
         int32_t      moe_stream_slots;     // expert slots per MoE layer, must be >= 3*moe_expert_used
         const char * moe_stream_log;       // optional path for a per-token miss log
         int32_t      moe_stream_io_threads; // threads that read the sidecar, 0 = 8
@@ -487,6 +489,8 @@ extern "C" {
         int64_t      moe_stream_vram_scratch;   // the op scratch pool mapped before the VRAM check, bytes; -1 = derived from the model, 0 = not mapped
         int64_t      moe_stream_vram_growth;    // VRAM the CUDA runtime still adds after the load-time check, bytes, 0 = derived
         const char * moe_stream_correction;     // the trained correction file of the router-trick guess, NULL = none
+                                            // the words `model` (the data appended to a TokenWing model file) and `auto` (file, built file, or fit one)
+        int32_t      moe_stream_correction_words; // decode words the correction builder samples, 0 = the default
         int32_t      moe_stream_idle_load;      // 1 = idle-time loading (empty RAM slots filled from the usage table), 2 = 1 + every RAM slot filled before the model counts as loaded, 0 = off
         const char * moe_stream_usage_file;     // the usage table's path, NULL = next to the sidecar (<sidecar>.usage.json)
         int32_t      moe_stream_idle_pause_ms;  // no call for this long = idle, 0 = 500

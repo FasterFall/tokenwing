@@ -2770,6 +2770,12 @@ bool llama_context::lm_remove_call() {
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    // the correction builder: when the run just fitted and wrote its file, load it here, between calls - the graphs of
+    // the next call read the corrected matrices, the scheduler rebuilds the ones whose guess tensors changed
+    if (auto * ms_cb = ctx_moe_stream(); ms_cb && ms_cb->cb) {
+        ms_cb->cb->poll_enable();
+    }
+
     // TEST ONLY: one TT line per step of a prompt call, the process_ubatch sums at its end (after end_call: declared first)
     struct tt_call_t {
         bool on;
@@ -7817,7 +7823,7 @@ void llama_moe_stream_print_stats(const llama_context * ctx) {
     if (ctx && ctx->ctx_moe_stream()) {
         ctx->ctx_moe_stream()->print_stats();
 
-        if (ctx->ctx_moe_stream()->rec_on()) {
+        if (ctx->ctx_moe_stream()->rec_active()) {
             ctx->ctx_moe_stream()->rec_write(moe_stream_router_json(ctx->get_model(), *ctx->ctx_moe_stream()));
         }
     }

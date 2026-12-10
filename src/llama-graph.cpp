@@ -2462,7 +2462,7 @@ void llm_graph_context::moe_guess_finish_in(const llama_model & model, int il, g
                 // The model's own guess input for this target, only where a one-token graph reads it (the far guesses up to
                 // --moe-stream-lookahead, the recorder's leads): each is a few ops, and unused ones would only fill the graph's context
                 const bool used = n_tokens == 1 && ((mstream->prefetch_on() && d <= (int) mstream->lookahead) ||
-                                                    (mstream->rec_on() && d <= llama_moe_stream::REC_LEADS && mstream->rec_lead_avail(il, d)));
+                                                    (mstream->rec_on() && d <= mstream->rec_capture_leads() && mstream->rec_lead_avail(il, d)));
                 if (guess_in && g.pred_base && d >= 2 && used) {
                     g.rec.in[d] = guess_in(il + d);
                 }
@@ -3699,7 +3699,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
                 ggml_tensor * lead[llama_moe_stream::REC_LEADS + 1] = { nullptr };
 
-                for (int d = 1; d <= llama_moe_stream::REC_LEADS; d++) {
+                for (int d = 1; d <= mstream->rec_capture_leads(); d++) {
                     const int X = il + d;
 
                     if (!rec || !mstream->rec_lead_avail(il, d) || rec->gate[d] == nullptr) {
@@ -3740,7 +3740,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 }
 
                 // one copy per run of consecutive leads: [n_expert, run] into the slot of the first of them
-                for (int d = 1; d <= llama_moe_stream::REC_LEADS; ) {
+                for (int d = 1; d <= mstream->rec_capture_leads(); ) {
                     if (!lead[d]) {
                         d++;
                         continue;
@@ -3749,7 +3749,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     int      d1  = d;
                     ggml_tensor * cat = ggml_cont(ctx0, lead[d]);
 
-                    while (d1 + 1 <= llama_moe_stream::REC_LEADS && lead[d1 + 1]) {
+                    while (d1 + 1 <= mstream->rec_capture_leads() && lead[d1 + 1]) {
                         d1++;
                         cat = ggml_concat(ctx0, cat, lead[d1], 1);
                     }

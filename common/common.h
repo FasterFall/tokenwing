@@ -788,6 +788,7 @@ struct common_params {
     int32_t moe_trace_routing_topk = 0;
     std::string moe_stream = "";      // sidecar metadata path, empty = disabled
     std::string moe_stream_log = "";  // per-token miss log path
+    int32_t     moe_stream_raw = -1;  // with --moe-stream model on a GGUF that is not a TokenWing model file: -1 auto, 0 off, 1 on
     // The defaults (gpu-layers auto, gpu-waves 512) have to
     // live here: a tool that sets nothing but --moe-stream used to get neither feature
     int32_t     moe_stream_slots = 0;  // expert slots per MoE layer, 0 = follow the RAM budget
@@ -895,7 +896,8 @@ struct common_params {
     int64_t     moe_stream_vram_free = 0;           // end-state keep-free that sizes the pool's N, bytes, 0 = off
     int64_t     moe_stream_vram_scratch = -1;       // the op scratch pool mapped before the VRAM check, bytes; -1 = derived from the model, 0 = not mapped
     int64_t     moe_stream_vram_growth = 0;         // what the CUDA runtime adds lazily after the load-time check, bytes, 0 = derived
-    std::string moe_stream_correction = "";         // the trained correction file of the router-trick guess, "" = off
+    std::string moe_stream_correction = "";         // the trained correction file of the router-trick guess, "" = off; the words `model` and `auto`
+    int32_t     moe_stream_correction_words = 0;    // decode words the correction builder samples, 0 = the default
     int32_t     moe_stream_idle_load = 0;           // 1 = idle-time loading of empty RAM slots from the usage table; 2 = also every RAM slot filled before the model counts as loaded
     std::string moe_stream_usage_file = "";         // the usage table's path, "" = <sidecar>.usage.json
     int32_t     moe_stream_idle_pause_ms = 0;       // no call for this long = idle, 0 = 500

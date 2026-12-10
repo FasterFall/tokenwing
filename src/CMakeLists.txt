@@ -38,6 +38,7 @@ set(LLAMA_CORE_SOURCES
     llama-model.cpp
     llama-moe-correction.cpp
     llama-moe-corr-file.cpp
+    llama-moe-corr-build.cpp
     llama-moe-stream.cpp
     llama-quant.cpp
     llama-sampler.cpp

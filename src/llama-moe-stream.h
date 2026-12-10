@@ -101,6 +101,11 @@ struct moe_stream_block {
         // was recorded, and then the read-back check compares the slot against the sidecar only.
         size_t      src_off  = 0;
         int32_t     src_shard = 0;
+        // the shard whose bytes the reads of this projection use: 0 = the file the engine opened as the sidecar
+        // (the only file of a plain model, the first of a split one), k>0 = model_shard_path(path, k). Set for the
+        // model-file reads of --moe-stream (a raw split GGUF keeps its expert tensors in any of its files); a
+        // sidecar's projections always read from the sidecar itself and leave it 0
+        int32_t     rshard = 0;
         // false when the metadata does not say where the tensor is in the model, and also when it does
         // not say which *shard*: a sidecar of a split GGUF built before the shard was recorded
         // would otherwise be compared against the wrong file (which the check reported on the IQ4_XS
@@ -141,6 +146,7 @@ struct llama_moe_stream_p1 {
     bool        prompt_values  = false;   // policy "decay": a prompt's expert uses count as decode words would
     float       prompt_end_halflife = 128.0f;   // tokens
     std::string chance_model;             // probability table for the 1-ahead reads, "" = off
+    int32_t     raw_model = -1;           // --moe-stream-raw with the `model` word: -1 auto (a GGUF that is not a TokenWing model file is streamed from itself), 0 off, 1 on
     float       read_threshold = 0.3f;    // read a 1-ahead candidate when its probability is at least this
     bool        cpu_skip_zero  = false;   // the CPU expert matmul writes 0 for the zero slices instead of computing them
     int         cpu_x4         = 0;       // 4-row MXFP4 kernel (same bits): 0 off, 1 256-bit, 2 512-bit registers
@@ -192,6 +198,9 @@ struct llama_moe_stream_p1 {
     int64_t     mtp_ctx_bytes   = 0;       // NextN KV/recurrent bytes ctx_dft allocates on the pool's GPU after vx_setup
     std::string correction_file;   // --moe-stream-correction FILE: the trained correction of the router-trick guess, "" = off
     uint64_t    correction_base = 0, correction_size = 0;   // the file is the `size` bytes at `base` of correction_file (the word `model`: data appended to the model file); 0 = the whole file
+    bool        correction_build = false;      // the correction resolved to nothing and can be fitted by the run (a raw model file, or the word `auto`): llama_moe_stream gets a builder
+    std::string correction_build_out;          // where the built file goes (the model file's name + ".correction")
+    int64_t     correction_words = 0;          // decode words the builder samples, 0 = the default
     bool        idle_load      = false;   // --moe-stream-idle-load 1 or 2 (idle-time loading)
     bool        fill_start     = false;   // --moe-stream-idle-load 2: every RAM slot filled before the model counts as loaded
     std::string usage_file;               // --moe-stream-usage-file, "" = <sidecar>.usage.json
@@ -335,6 +344,7 @@ struct llama_moe_stream_layer {
     bool   repacked   = false;  // the sidecar stores this layer's experts already repacked
     bool   by_proj    = false;  // the experts are read from the model file: each projection has its own place (file_off)
     size_t file_off[3] = { 0, 0, 0 };  // by_proj: file offset of expert 0 of gate, up, down; expert e is at file_off[p] + e*weights[p].size
+    int32_t file_shard[3] = { 0, 0, 0 };  // by_proj: the shard file_off[p] belongs to (0 = the file the engine opened; mgr->shard_fd)
 
     std::vector<llama_moe_stream_weight> weights;  // gate, up, down
 
@@ -2673,6 +2683,10 @@ struct llama_moe_stream {
     // gain in that guess (built at model load by corr.load; nullptr = the plain guess). A corrected pair's guess is
     // W' . rms_norm(base) with no gain, or W' . guess_in(X) on a hyper-connection model
     llama_moe_correction corr;
+
+    // the correction builder, when the run has nothing to load and can fit its own (model.cpp creates it; the remap ops feed words to it)
+    std::unique_ptr<llama_moe_corr_builder> cb;
+    bool corr_build_wanted = false;
     ggml_tensor * corr_gate(int32_t X, int32_t d) const { return corr.gate(X, d); }
     ggml_tensor * corr_unit(int32_t X, int32_t d) const { return corr.gate(X, d) != nullptr ? corr.unit(X) : nullptr; }
     bool    ws_on() const { return ws_D > 0; }
@@ -2843,7 +2857,11 @@ struct llama_moe_stream {
     // above), the residency of the next four layers' pools, and timestamps. Nothing here is passed to the
     // prefetcher or changes what is read, moved or evicted.
     static constexpr int32_t REC_LEADS = 4;
-    bool          rec_on() const { return rec_logit_t != nullptr; }
+    bool          rec_on() const { return rec_logit_t != nullptr; }   // capture tensors exist (the graph copies into them)
+    bool          rec_active() const { return !rec_dir.empty(); }     // a file recording: staging, events, appends (the builder captures without this)
+    // how many leads the graph's logit-capture loop builds: all REC_LEADS for a file recording, only the lookahead the
+    // correction builder fits for capture-only mode (else every streamed layer runs 3 extra routers per word for nothing)
+    int           rec_capture_leads() const { return rec_active() ? (int) REC_LEADS : (int) std::min<uint32_t>(REC_LEADS, std::max<uint32_t>(1, lookahead)); }
     ggml_tensor * rec_logits_tensor() const { return rec_logit_t; }
     // lead d (1..REC_LEADS) of SOURCE layer il: [n_expert] floats of the router of il+d on il's guess input
     size_t        rec_logits_offset(int32_t il, int32_t d) const { return ((size_t) il*REC_LEADS + (size_t) (d - 1))*n_expert_total; }
@@ -3002,6 +3020,14 @@ struct llama_moe_stream {
     std::deque<llama_moe_stream_job> q_refill; // elastic RAM's refill reads: after every needed and guessed read, el_refill_io at a time
     std::vector<std::thread>    io_threads;
     std::vector<std::unique_ptr<llama_file>> io_files;
+    // the further files of a split GGUF streamed as `model`: expert slices lie in them (a raw GGUF keeps each whole
+    // tensor in one file); index = shard, [0] unused (the engine's own `file`). Opened once at load, read by preadv
+    std::vector<std::unique_ptr<llama_file>> shard_files;
+    int shard_fd(int shard) const {
+        return shard > 0 && (size_t) shard < shard_files.size() && shard_files[(size_t) shard]
+            ? shard_files[(size_t) shard]->file_id()
+            : -1;
+    }
     int io_fd(int ith) const {
         return ith >= 0 && (size_t) ith < io_files.size() && io_files[(size_t) ith]
             ? io_files[(size_t) ith]->file_id()
@@ -3620,6 +3646,9 @@ std::string llama_moe_stream_sidecar_arg(const std::string & moe_stream, const s
 // where the named data appended to a TokenWing model file is (correction, vram_experts, usage_seed, layer_order); false
 // when the file is not one or has no such data
 bool llama_moe_model_file_blob(const std::string & model_path, const char * name, uint64_t & offset, uint64_t & size);
+
+// whether the GGUF at `path` is a TokenWing model file (the format key in its metadata); false for a plain GGUF
+bool llama_moe_model_file_is_tokenwing(const std::string & path);
 
 // the plan of --moe-stream for a model and a sidecar, without loading or allocating anything
 bool llama_moe_stream_print_plan(

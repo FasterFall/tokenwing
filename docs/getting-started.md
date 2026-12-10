@@ -20,7 +20,7 @@ The commands assume a CUDA 13 build. If you build with CUDA 12, change `--moe-st
 
 ## 2. Get a model
 
-TokenWing runs two models. Each is one GGUF file: the original model's quantization, laid out for TokenWing. Every tensor starts on a 4 KiB boundary, so the engine can read an expert from the SSD straight into memory, and the file ends with data the engine reads at start, such as which experts are used most in each layer. A plain GGUF of the same model from another source is refused with one line, so use these files.
+TokenWing runs two models. Each is one GGUF file: the original model's quantization, laid out for TokenWing. Every tensor starts on a 4 KiB boundary, so the engine can read an expert from the SSD straight into memory, and the file ends with data the engine reads at start, such as which experts are used most in each layer. Any other GGUF of a supported architecture works too: `--moe-stream model` streams its experts from where its files put them (no conversion, no extra disk; a split GGUF may keep them in any of its parts), and it fits its own prediction correction from the first words it generates (`--moe-stream-correction auto`), so the difference from a TokenWing file is a short calibration phase in the first session and one copy per expert read that is not on the drive's alignment. The converted files keep both without fitting anything.
 
 | Model | File | Size on disk | Download |
 |---|---|---|---|

@@ -3702,15 +3702,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--moe-stream"}, "PATH",
         "stream the routed MoE experts from the repacked sidecar described by PATH (the "
         "\"<sidecar>.json\" of tokenwing-tools/experts/expert_repack.py) into per-layer slot pools in RAM instead of "
-        "reading them from the model file. The word `model` streams from the model file itself, which then has to be a "
-        "TokenWing model file (tokenwing-tools/experts/make_model_file.py: the same GGUF with every tensor on a 4096-byte "
-        "boundary, checksums of sample experts, and optional data appended after the last tensor), so one file is all there is; "
-        "any other file is refused with one line. A read of an expert is then one request per projection (gate, up, down), "
-        "each at its own place in the file",
+        "reading them from the model file. The word `model` streams from the model file itself: a TokenWing model file "
+        "(tokenwing-tools/experts/make_model_file.py: the same GGUF with every tensor on a 4096-byte boundary, checksums "
+        "of sample experts, and optional data appended after the last tensor), or - see --moe-stream-raw - any other GGUF, "
+        "whose expert slices are read where they lie, in any file of a split one. A read of an expert is then one request "
+        "per projection (gate, up, down), each at its own place in its own file",
         [](common_params & params, const std::string & value) {
             params.moe_stream = value;
         }
     ));
+    add_opt(common_arg(
+        {"--moe-stream-raw"}, "[auto|0|1]",
+        "with the `model` word of --moe-stream: stream a GGUF that was never converted with make_model_file.py, reading "
+        "its expert slices in place (slices of a 512-multiple size; a slice off the drive's alignment goes through one "
+        "copy; a split GGUF may hold its experts in any of its files). 0 = refuse such a file with one line (the old "
+        "behaviour), 1 = accept it, auto = 1 (default). A TokenWing model file behaves exactly the same in every setting",
+        [](common_params & params, const std::string & value) {
+            params.moe_stream_raw = value == "auto" || value.empty() ? -1 : std::stoi(value) != 0 ? 1 : 0;
+        }
+    ).set_env("LLAMA_ARG_MOE_STREAM_RAW"));
     add_opt(common_arg(
         {"--moe-stream-fast-prefill"}, "[auto|0|1]",
         "enable all layer-major, sliding-window, wave planner, copy-ahead, prompt-lending, and CUDA/ROCm prefill fast paths (default: auto = on with --moe-stream)",
@@ -4515,9 +4525,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "file's model check whenever the model has it and is required only for `bailingmoe3`. A damaged file, another model or quant, "
         "or a setting it does not fit = the plain guess and one line saying why, never an abort. The word `model` takes the correction "
         "appended to a TokenWing model file (make_model_file.py --correction); a model file without one gives the plain guess and one line "
-        "(default: unset = the plain guess)",
+        "(default: unset = the plain guess). The word `auto` takes the appended correction when the model file has one, else the file "
+        "'<model>.correction' next to it, else the run fits one itself from its first decode words, writes that file, and switches to it "
+        "(llama_moe_corr_build; also the behaviour of `model` on a plain GGUF, which carries none)",
         [](common_params & params, const std::string & value) {
             params.moe_stream_correction = value;
+        }
+    ).set_internal());
+    add_opt(common_arg(
+        {"--moe-stream-correction-words"}, "N",
+        "decode words the correction builder samples before it fits and writes the file (default: 6144; the rows are "
+        "one in four, freed when the file is written; a run that never reaches N words in one session fits nothing and "
+        "keeps the plain guess)",
+        [](common_params & params, int value) {
+            params.moe_stream_correction_words = value;
         }
     ).set_internal());
     add_opt(common_arg(

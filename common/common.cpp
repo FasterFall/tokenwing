@@ -1808,6 +1808,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
     mparams.moe_stream                  = params.moe_stream.empty() ? NULL : params.moe_stream.c_str();
+    mparams.moe_stream_raw              = params.moe_stream_raw;
     mparams.moe_stream_slots            = params.moe_stream_slots;
     mparams.moe_stream_log              = params.moe_stream_log.empty() ? NULL : params.moe_stream_log.c_str();
     mparams.moe_stream_io_threads       = params.moe_stream_io_threads;
@@ -1889,6 +1890,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.moe_stream_vram_scratch     = params.moe_stream_vram_scratch;
     mparams.moe_stream_vram_growth      = params.moe_stream_vram_growth;
     mparams.moe_stream_correction       = params.moe_stream_correction.empty() ? NULL : params.moe_stream_correction.c_str();
+    mparams.moe_stream_correction_words = params.moe_stream_correction_words;
     mparams.moe_stream_idle_load        = params.moe_stream_idle_load;
     mparams.moe_stream_usage_file       = params.moe_stream_usage_file.empty() ? NULL : params.moe_stream_usage_file.c_str();
     mparams.moe_stream_idle_pause_ms    = params.moe_stream_idle_pause_ms;

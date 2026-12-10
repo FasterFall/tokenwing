@@ -1602,11 +1602,15 @@ struct moe_model_file_info {
     std::map<std::string, std::pair<uint64_t, uint64_t>> blobs;      // name -> offset, size
 };
 
+static json moe_model_file_read_raw(const std::string & path, const llama_moe_stream::model_info * mi, moe_model_file_info & info);
+
 // Opens the GGUF header of a TokenWing model file: its format key, the appended data, and, with `mi`, the experts. Throws one sentence on
 // anything that is not as a TokenWing model file must be. Returns the experts as the description an experts file's JSON gives, so that
 // the constructor reads one format: per MoE layer the three projections as one virtual block (gate | up | down, as a pool slot holds
-// them) with the file offset of each projection's expert 0.
-static json moe_model_file_read(const std::string & path, const llama_moe_stream::model_info * mi, moe_model_file_info & info) {
+// them) with the file offset of each projection's expert 0. With `mi` null only the appended data is collected (a plain GGUF has none).
+// raw_ok = --moe-stream-raw: a GGUF without the format key is read where it lies (moe_model_file_read_raw).
+static json moe_model_file_read(const std::string & path, const llama_moe_stream::model_info * mi, moe_model_file_info & info,
+        bool raw_ok) {
     gguf_init_params gp = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
     gguf_context * g = gguf_init_from_file(path.c_str(), gp);
 
@@ -1619,9 +1623,15 @@ static json moe_model_file_read(const std::string & path, const llama_moe_stream
     const int64_t k_fmt = gguf_find_key(g, MOE_STREAM_MODEL_FORMAT_KEY);
 
     if (k_fmt < 0 || gguf_get_kv_type(g, k_fmt) != GGUF_TYPE_STRING) {
-        throw std::runtime_error(format("'%s' is not a TokenWing model file (it has no %s key). Convert it first with "
-                    "python3 tokenwing-tools/experts/make_model_file.py MODEL.gguf -o OUT.gguf, or give --moe-stream the .json of an "
-                    "experts file", path.c_str(), MOE_STREAM_MODEL_FORMAT_KEY));
+        if (!mi) {
+            return json();   // a plain GGUF carries no appended data; the blob lookup stops here
+        }
+        if (!raw_ok) {
+            throw std::runtime_error(format("'%s' is not a TokenWing model file (it has no %s key) and --moe-stream-raw 0. Convert it first with "
+                        "python3 tokenwing-tools/experts/make_model_file.py MODEL.gguf -o OUT.gguf, give --moe-stream the .json of an "
+                        "experts file, or drop --moe-stream-raw 0 to stream it where it lies", path.c_str(), MOE_STREAM_MODEL_FORMAT_KEY));
+        }
+        return moe_model_file_read_raw(path, mi, info);
     }
 
     if (strcmp(gguf_get_val_str(g, k_fmt), MOE_STREAM_MODEL_FORMAT_VALUE) != 0) {
@@ -1759,11 +1769,194 @@ static json moe_model_file_read(const std::string & path, const llama_moe_stream
     return meta;
 }
 
+// Whether the GGUF at `path` is a TokenWing model file (the format key), by its header alone. False for a plain GGUF
+// and for anything unreadable (the caller's own header read reports that).
+static bool moe_model_file_is_tokenwing(const std::string & path) {
+    gguf_init_params gp = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
+    gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+
+    if (!g) {
+        return false;
+    }
+
+    const int64_t k = gguf_find_key(g, MOE_STREAM_MODEL_FORMAT_KEY);
+    const bool ok = k >= 0 && gguf_get_kv_type(g, k) == GGUF_TYPE_STRING;
+
+    gguf_free(g);
+
+    return ok;
+}
+
+// A plain GGUF, one file or a llama-gguf-split set, given to --moe-stream model: the expert slices where the converter
+// put them. The checks are the ones the reads actually need, not a rewrite of the file:
+//   - every MoE layer has all three of gate, up and down (the engine's by_proj reads),
+//   - the tensor size divides into experts and one expert's slice is a multiple of the smallest sector
+//     (slices are read whole; a slice that is OFF the drive's alignment reads through moe_stream_preadv's bounce copy),
+//   - a tensor lies whole in one file (how llama-gguf-split writes splits) - the slice's file is recorded per projection.
+// No checksums and no appended data (those are the TokenWing model file's): the read-back check compares slots against
+// these very file ranges, and the correction and the other data simply are not there (the plain guess runs).
+static json moe_model_file_read_raw(const std::string & path, const llama_moe_stream::model_info * mi, moe_model_file_info & info) {
+    struct raw_proj {
+        int    shard = -1;
+        size_t start = 0;   // absolute offset of the tensor's first byte in that file
+        size_t tsize = 0;
+    };
+
+    std::vector<std::string> shards(1, path);
+
+    for (int i = 1; model_shard_path(path, i) != path; i++) {
+        const std::string sp = model_shard_path(path, i);
+        llama_file f(sp.c_str(), "rb");
+        if (f.size() == 0) {
+            break;   // not a split file, or the set ends here (model_bytes_total reads the same names)
+        }
+        shards.push_back(sp);
+    }
+
+    std::vector<size_t> data_off(shards.size(), 0);
+    std::vector<size_t> fsize(shards.size(), 0);
+    std::vector<std::array<raw_proj, 3>> tl(mi->n_layer_all);
+
+    static const char * const suffixes[3] = { ".ffn_gate_exps.weight", ".ffn_up_exps.weight", ".ffn_down_exps.weight" };
+
+    for (size_t k = 0; k < shards.size(); k++) {
+        gguf_init_params gp = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
+        gguf_context * g = gguf_init_from_file(shards[k].c_str(), gp);
+
+        if (!g) {
+            throw std::runtime_error(format("cannot read the GGUF header of '%s'", shards[k].c_str()));
+        }
+
+        llama_file f(shards[k].c_str(), "rb");
+
+        data_off[k] = gguf_get_data_offset(g);
+        fsize[k]    = f.size();
+
+        for (int64_t t = 0; t < gguf_get_n_tensors(g); t++) {
+            const std::string name = gguf_get_tensor_name(g, t);
+
+            if (name.compare(0, 4, "blk.") != 0) {
+                continue;
+            }
+
+            for (int p = 0; p < 3; p++) {
+                const size_t slen = strlen(suffixes[p]);
+
+                if (name.size() <= slen || name.compare(name.size() - slen, slen, suffixes[p]) != 0) {
+                    continue;
+                }
+
+                const int il = atoi(name.c_str() + 4);
+
+                if (il >= 0 && (size_t) il < tl.size()) {
+                    if (tl[il][p].shard >= 0) {
+                        gguf_free(g);
+                        throw std::runtime_error(format("'%s': tensor '%s' is in file %d and in file %d: the split GGUF is damaged",
+                                    path.c_str(), name.c_str(), tl[il][p].shard, (int) k));
+                    }
+                    tl[il][p] = { (int) k, data_off[k] + gguf_get_tensor_offset(g, t), gguf_get_tensor_size(g, t) };
+                }
+
+                break;
+            }
+        }
+
+        gguf_free(g);
+    }
+
+    json meta;
+    meta["format"]                = MOE_STREAM_FORMAT;
+    meta["io_align"]              = MOE_STREAM_ALIGN;
+    meta["source"]                = { { "path", path } };
+    meta["n_expert"]              = mi->n_expert;
+    meta["n_expert_used"]         = mi->n_expert_used;
+    meta["block_bytes"]           = nullptr;
+    meta["block_bytes_per_layer"] = json::object();
+    meta["sidecar_bytes"]         = 0;
+    meta["blocks"]                = json::object();
+
+    static const char * const projs[3] = { "gate", "up", "down" };
+
+    for (uint32_t il = 0; il < mi->n_layer_all; il++) {
+        int n_found = 0;
+
+        for (int p = 0; p < 3; p++) {
+            n_found += tl[il][p].shard >= 0 ? 1 : 0;
+        }
+
+        if (n_found == 0) {
+            continue;   // a dense layer
+        }
+
+        if (n_found != 3) {
+            throw std::runtime_error(format("layer %u of '%s' has some but not all of its gate, up and down expert tensors", il, path.c_str()));
+        }
+
+        json   blk;
+        json   pj;
+        size_t total = 0;
+
+        for (int p = 0; p < 3; p++) {
+            const raw_proj & fr = tl[il][p];
+            const size_t     slice = fr.tsize/mi->n_expert;
+
+            if (fr.tsize % mi->n_expert != 0) {
+                throw std::runtime_error(format("layer %u of '%s': %s expert tensor of %zu bytes does not divide into %u experts",
+                            il, path.c_str(), projs[p], fr.tsize, mi->n_expert));
+            }
+
+            if (slice % MOE_STREAM_SLICE_ALIGN != 0) {
+                throw std::runtime_error(format("layer %u of '%s': an expert slice of %zu bytes is not a multiple of %zu, it cannot be streamed "
+                            "in place: make a TokenWing model file with tokenwing-tools/experts/make_model_file.py or an experts file with "
+                            "tokenwing-tools/experts/expert_repack.py", il, path.c_str(), slice, MOE_STREAM_SLICE_ALIGN));
+            }
+
+            if (fr.start + fr.tsize > fsize[fr.shard]) {
+                throw std::runtime_error(format("layer %u of '%s': the %s expert tensor ends at %zu, after the end of file %d (%zu bytes): the split GGUF is cut off",
+                            il, path.c_str(), projs[p], fr.start + fr.tsize, fr.shard, fsize[fr.shard]));
+            }
+
+            pj[projs[p]] = {
+                { "offset",         total },
+                { "size",           slice },
+                { "source_tensor",  format("blk.%u.ffn_%s_exps.weight", il, projs[p]) },
+                { "file_offset",    fr.start },
+                { "source_offset",  fr.start },   // absolute in the shard file, the convention of expert_repack.py
+                { "source_shard",   fr.shard },
+                { "read_shard",     fr.shard },
+            };
+
+            total += slice;
+        }
+
+        blk["base_offset"]  = 0;
+        blk["block_bytes"]  = total;
+        blk["by_proj"]      = true;
+        blk["projections"]  = pj;
+        meta["blocks"][std::to_string(il)]                = blk;
+        meta["block_bytes_per_layer"][std::to_string(il)] = total;
+    }
+
+    if (meta["blocks"].empty()) {
+        throw std::runtime_error(format("'%s' has no routed expert tensors to stream (no blk.N.ffn_{gate,up,down}_exps.weight in any of its files)",
+                    path.c_str()));
+    }
+
+    info.sums.assign(mi->n_layer_all, {});
+    info.has_sums.assign(mi->n_layer_all, 0);
+
+    return meta;
+}
+
+bool llama_moe_model_file_is_tokenwing(const std::string & path) {
+    return moe_model_file_is_tokenwing(path);
+}
+
 bool llama_moe_model_file_blob(const std::string & model_path, const char * name, uint64_t & offset, uint64_t & size) {
     moe_model_file_info info;
 
     try {
-        moe_model_file_read(model_path, nullptr, info);
+        moe_model_file_read(model_path, nullptr, info, /* raw_ok = */ true);
     } catch (const std::exception &) {
         return false;
     }
@@ -2019,6 +2212,18 @@ llama_moe_stream::llama_moe_stream(
                                                                                             : &llama_moe_stream::la_less_b;
     la_extra_near = p1.plan_extra_near;
     la_comb       = la_on && p1.guess_combined;
+
+    // the correction builder: wanted when the run resolved no correction file but may fit its own
+    // (--moe-stream-correction `auto`, or `model` on a raw GGUF without correction data). It fits the guess this run
+    // makes, so the settings that build the guess differently also stop it here - the same list llama_moe_correction
+    // refuses a trained file for, plus the combined far-guess step, whose stacks a mid-run enable would have to rebuild
+    corr_build_wanted = p1.correction_build && p1.correction_file.empty() && do_prefetch && pred_shared &&
+                        p1.chance_model.empty() && prefetch_lead < 2 && !la_comb;
+
+    if (p1.correction_build && p1.correction_file.empty() && !corr_build_wanted) {
+        fprintf(stderr, "llama_moe_corr_build: off: the guess this run makes is not one a correction trains on "
+                        "(needs prefetch on, --moe-stream-pred-shared 1, no chance model, --moe-stream-prefetch-lead 1, not the combined far guess)\n");
+    }
     // Test only, read once: the bit check of the combined step (1), its failure test (2: one low bit of one combined score
     // flipped in the check's copy - the run must stop). Ignored without the combined step (as at a plan-only call)
     if (la_comb && getenv("MOE_STREAM_TEST_GUESS_CHECK") && atoi(getenv("MOE_STREAM_TEST_GUESS_CHECK")) != 0) {
@@ -2362,18 +2567,25 @@ llama_moe_stream::llama_moe_stream(
     json meta;
 
     if (model_file) {
-        if (model_bytes_total(model_path) > 0) {
+        // --moe-stream-raw: a GGUF that was never converted is streamed from where its tensors lie, in any of the
+        // files of a split one. The old gate (every expert in the first file) stays for TokenWing model files and
+        // for raw = 0, where the refusal message is the one this program gave before
+        const bool raw_ok        = p1.raw_model != 0;
+        const bool tokenwing_f   = moe_model_file_is_tokenwing(model_path);
+
+        if ((!raw_ok || tokenwing_f) && model_bytes_total(model_path) > 0) {
             const int k = model_shard_with_experts(model_path);
             if (k != 0) {
                 throw std::runtime_error(format("'%s' is the first file of a split GGUF and %s: --moe-stream model streams the experts from "
                             "the first file only (merge the shards with llama-gguf-split --merge, then convert it with "
-                            "tokenwing-tools/experts/make_model_file.py)", model_path.c_str(),
-                            k < 0 ? "another of its files cannot be read" : format("file %d holds routed experts too", k).c_str()));
+                            "tokenwing-tools/experts/make_model_file.py%s)", model_path.c_str(),
+                            k < 0 ? "another of its files cannot be read" : format("file %d holds routed experts too", k).c_str(),
+                            tokenwing_f ? "" : ", or drop --moe-stream-raw 0 to stream it where its files leave it"));
             }
         }
 
         moe_model_file_info mfi;
-        meta        = moe_model_file_read(model_path, &mi, mfi);
+        meta        = moe_model_file_read(model_path, &mi, mfi, raw_ok);
         mf_sums     = std::move(mfi.sums);
         mf_has_sums = std::move(mfi.has_sums);
         mf_blobs    = std::move(mfi.blobs);
@@ -2549,6 +2761,8 @@ llama_moe_stream::llama_moe_stream(
             out.src_off   = out.has_src ? (size_t) p.at("source_offset") : 0;
             out.src_shard = p.contains("source_shard") ? (int32_t) p.at("source_shard") : 0;
             out.file_off  = p.contains("file_offset") ? (size_t) p.at("file_offset") : 0;
+            // which file the file_off is in (the model-file reads of a raw split GGUF); 0 = the file the engine opened
+            out.rshard    = p.contains("read_shard") ? (int32_t) p.at("read_shard") : 0;
 
             if (out.has_src && model_is_split && !p.contains("source_shard")) {
                 out.has_src = false;
@@ -2575,6 +2789,37 @@ llama_moe_stream::llama_moe_stream(
         }
 
         have[il] = 1;
+    }
+
+    // A plain (raw) split GGUF streamed as `model`: its expert tensors lie in any of the files. Open the ones the
+    // geometry names, once, here - the reads pick the handle by the projection's shard (0 = the engine's own file).
+    // The same O_DIRECT-then-buffered rule as the sidecar file: a shard the drive cannot read directly reads through
+    // the page cache; the bounce copy in moe_stream_preadv does not care which
+    if (model_file) {
+        int max_shard = 0;
+
+        for (const auto & b : blocks) {
+            max_shard = std::max(max_shard, std::max(b.gate.rshard, std::max(b.up.rshard, b.down.rshard)));
+        }
+
+        if (max_shard > 0) {
+            shard_files.resize(max_shard + 1);
+
+            for (int k = 1; k <= max_shard; k++) {
+                const std::string sp = model_shard_path(model_file_path, k);
+                auto sf = std::make_unique<llama_file>(sp.c_str(), "rb", /* use_direct_io = */ true);
+                if (sf->size() == 0 || !sf->has_direct_io()) {
+                    sf = std::make_unique<llama_file>(sp.c_str(), "rb");
+                    if (sf->size() == 0) {
+                        throw std::runtime_error(format("cannot open the model file shard %d ('%s')", k, sp.c_str()));
+                    }
+                }
+                shard_files[k] = std::move(sf);
+            }
+
+            LLAMA_LOG_INFO("%s: streaming the plain GGUF '%s' from %zu files (the expert slices read where the split put them)\n",
+                    __func__, model_shard_path(model_file_path, 0).c_str(), shard_files.size());
+        }
     }
 
     // The direct-read alignment of the drive under the file (the OS layer), set before any read. The slices are multiples of
@@ -3384,7 +3629,7 @@ llama_moe_stream::llama_moe_stream(
     // input it was trained on. These are graph tensors, and the eval callback cannot read them (
     // ggml_backend_tensor_get from inside a compute op deadlocks), so the graph copies them into
     // engine-owned host memory here and the remap op of the last streamed layer writes the word out.
-    if (!pred_input_in.empty()) do {   // a diagnostic - what it cannot have switches it off with one line (break)
+    if ((!pred_input_in.empty() || corr_build_wanted)) do {   // a diagnostic - what it cannot have switches it off with one line (break); the correction builder needs the same slots
         if (n_streamed == 0) {
             fprintf(stderr, "llama_moe_stream: --moe-stream-pred-input is off: no MoE layer is streamed\n");
             break;
@@ -3480,7 +3725,7 @@ llama_moe_stream::llama_moe_stream(
     // and the routing weights of the real top-k) - one decode word's worth, overwritten every word, and
     // the remap op of the last streamed layer appends the finished word to the output vectors. The rest
     // (real ids, residency, timestamps) is staged by the remap ops themselves.
-    if (!record_dir_in.empty()) do {   // a diagnostic (as pred-input)
+    if (!record_dir_in.empty() || corr_build_wanted) do {   // a diagnostic (as pred-input); the correction builder needs the same slots
         if (n_streamed == 0) {
             fprintf(stderr, "llama_moe_stream: --moe-stream-record is off: no MoE layer is streamed\n");
             break;
@@ -3525,8 +3770,9 @@ llama_moe_stream::llama_moe_stream(
 
         // TEST ONLY (MOE_STREAM_TEST_REC_RLOGITS=1): one fixed host slot per TARGET layer for the REAL
         // router logits next to the leads' guess logits above (same reason for a fixed slot: a captured CUDA
-        // graph bakes the destination address in). Off by default; nothing reads it in the engine.
-        const bool want_rlogits = getenv("MOE_STREAM_TEST_REC_RLOGITS") && atoi(getenv("MOE_STREAM_TEST_REC_RLOGITS")) != 0;
+        // graph bakes the destination address in). Off by default; nothing reads it in the engine. The correction
+        // builder is the one reader: it needs the same slot, without the file.
+        const bool want_rlogits = corr_build_wanted || (getenv("MOE_STREAM_TEST_REC_RLOGITS") && atoi(getenv("MOE_STREAM_TEST_REC_RLOGITS")) != 0);
 
         if (want_rlogits) {
             const size_t n_rl   = (size_t) n_layer_in*n_expert;
@@ -3563,6 +3809,9 @@ llama_moe_stream::llama_moe_stream(
         const size_t Ls = il_of_moe.size();
         const size_t mw = (size_t) rec_max_words;
 
+        // with the correction builder capturing but no file recording running, the output vectors and the
+        // event buffers stay unallocated and the recorder's staging below never runs
+        if (!rec_dir.empty()) {
         rec_o_words.reserve(mw);
         rec_o_truth.reserve(mw*Ls*k);
         rec_o_truth_w.reserve(mw*Ls*k);
@@ -3580,11 +3829,14 @@ llama_moe_stream::llama_moe_stream(
         rec_o_t_word.reserve(mw*2);
         rec_o_t_snap.reserve(mw*Ls);
         rec_s_tsnap.assign(nl, 0);
+        }
 
         // half 2: the drive events. One buffer for the graph thread and one per I/O thread, reserved here
         // and never grown (a full buffer counts its drops). Every event is made under the engine's lock, so a
-        // buffer is only ever touched by its own thread and needs no lock of its own.
-        rec_ev_on = true;
+        // buffer is only ever touched by its own thread and needs no lock of its own. Only for a file
+        // recording: the correction builder would pay the per-read event cost for nothing.
+        rec_ev_on = !rec_dir.empty();
+        if (rec_ev_on) {
         // + one buffer for the guess helper's ADD / DROP / BIND events (at index 1 + n_io), only with needed-early 1,
         // at the graph thread's cap: the guesses' list events moved there from the graph thread's buffer
         const size_t n_buf = 1 + n_io + (ne_on ? 1 : 0);
@@ -3604,12 +3856,15 @@ llama_moe_stream::llama_moe_stream(
         for (size_t b = 0; b < rec_ev.size(); b++) {
             rec_ev[b].reserve(rec_ev_cap[b]);
         }
+        }
 
+        if (!rec_dir.empty()) {
         fprintf(stderr, "%s: recording -> %s/: %zu streamed layers x %d leads x %u logits, up to %d decode words "
                 "(%.0f MiB at the cap), %.2f MiB of host slots\n", __func__, rec_dir.c_str(), Ls, (int) REC_LEADS,
                 n_expert, rec_max_words,
                 (double) mw*Ls*(REC_LEADS*n_expert*sizeof(float) + REC_LEADS*(n_expert/8)*2 + k*(8 + 4 + 4 + 1) + 16)/1048576.0,
                 (double) (n_lg_b + n_w_b)/1048576.0);
+        }
     } while (0);
 
     // The VRAM experts' list, checked against the model and the streamed layers before anything is allocated
@@ -4271,6 +4526,8 @@ llama_moe_stream::~llama_moe_stream() {
     }
     io_threads.clear();
     io_files.clear();
+    shard_files.clear();
+    cb.reset();   // the correction builder's worker, joined before any slot or row it used is freed
     q_demand.clear();
     q_prefetch.clear();
     q_refill.clear();
@@ -4545,6 +4802,9 @@ ggml_tensor * llama_moe_stream::create_pool(int32_t il, const std::string & name
         sl->file_off[0] = blk.gate.file_off;
         sl->file_off[1] = blk.up.file_off;
         sl->file_off[2] = blk.down.file_off;
+        sl->file_shard[0] = blk.gate.rshard;
+        sl->file_shard[1] = blk.up.rshard;
+        sl->file_shard[2] = blk.down.rshard;
         sl->block_bytes = blk.block_bytes;
         sl->slot_expert .assign(nsa, -1);
         sl->slot_state  .assign(nsa, MOE_STREAM_SLOT_EMPTY);
@@ -5208,8 +5468,14 @@ static ssize_t moe_stream_preadv(int fd, const iovec * iov, int n, int64_t off) 
 // one preadv of an expert block into the three pool slices, zero copy. Called from the I/O threads,
 // so a failure is only recorded: the remap op that asked for the expert reports it.
 // Reads [off, off+len), which is the whole block when len == 0 (chunking off). The range is cut
-// at the projection boundaries, so a chunk is still one preadv with at most three iovecs and the
-// file offsets stay 4096-aligned, which O_DIRECT needs.
+// at the projection boundaries, so a chunk is still one preadv with at most three iovecs.
+// The file a by_proj projection lies in: shard 0 is the handle the caller already has (the model's first file, or the
+// sidecar); a raw split GGUF names further files (llama_moe_stream::shard_fd, opened once at load)
+static inline int moe_stream_shard_fd(const llama_moe_stream_layer & sl, int p, int fd) {
+    const int shard = sl.file_shard[p];
+    return shard > 0 && sl.mgr ? sl.mgr->shard_fd(shard) : fd;
+}
+
 static bool moe_stream_read_range(
         int fd, llama_moe_stream_layer & sl, int32_t expert, int32_t slot, int64_t off, int32_t len, bool dz_touch = false) {
     if (sl.weights.size() != 3) {
@@ -5229,6 +5495,7 @@ static bool moe_stream_read_range(
 
     iovec   iov[3];
     int64_t io_off[3];   // by_proj: where in the model file each of the pieces is (one request per projection)
+    int     iov_p[3];    // which projection each piece is (its file: sl.file_shard[p])
     int     n_iov = 0;
 
     int64_t p_off = 0;   // where this projection starts inside the block
@@ -5248,6 +5515,7 @@ static bool moe_stream_read_range(
         io_off[n_iov]       = (int64_t) (sl.file_off[p] + (size_t) expert*w.size + (size_t) (a - p0));
         iov[n_iov].iov_base = (char *) w.mem + (size_t) slot*w.size + (size_t) (a - p0);
         iov[n_iov].iov_len  = (size_t) (b - a);
+        iov_p[n_iov]        = p;
         n_iov += 1;
     }
 
@@ -5273,7 +5541,7 @@ static bool moe_stream_read_range(
 
     if (sl.by_proj) {   // the model file holds the projections in separate places: one read for each piece
         for (int i = 0; i < n_iov; i++) {
-            const ssize_t r = moe_stream_preadv(fd, &iov[i], 1, io_off[i]);
+            const ssize_t r = moe_stream_preadv(moe_stream_shard_fd(sl, iov_p[i], fd), &iov[i], 1, io_off[i]);
 
             if (r < 0) {
                 return false;
@@ -5324,6 +5592,7 @@ static bool moe_stream_read_range_to(
 
     iovec   iov[3];
     int64_t io_off[3];   // by_proj: where in the model file each of the pieces is
+    int     iov_p[3];    // which projection each piece is (its file: sl.file_shard[p])
     int     n_iov = 0;
 
     int64_t p_off = 0;   // where this projection starts inside the block
@@ -5343,6 +5612,7 @@ static bool moe_stream_read_range_to(
         io_off[n_iov]       = (int64_t) (sl.file_off[p] + (size_t) expert*w.size + (size_t) (a - p0));
         iov[n_iov].iov_base = dst + sl.weights[p].offs + (size_t) (a - p0);
         iov[n_iov].iov_len  = (size_t) (b - a);
+        iov_p[n_iov]        = p;
         n_iov += 1;
     }
 
@@ -5352,7 +5622,7 @@ static bool moe_stream_read_range_to(
 
     if (sl.by_proj) {   // one read for each piece, see moe_stream_read_range
         for (int i = 0; i < n_iov; i++) {
-            const ssize_t r = moe_stream_preadv(fd, &iov[i], 1, io_off[i]);
+            const ssize_t r = moe_stream_preadv(moe_stream_shard_fd(sl, iov_p[i], fd), &iov[i], 1, io_off[i]);
 
             if (r < 0) {
                 return false;
@@ -5395,7 +5665,7 @@ static ssize_t moe_stream_pread_block(int fd, const llama_moe_stream_layer & sl,
     for (int p = 0; p < 3; p++) {
         const size_t  n = sl.weights[p].size;
         const iovec   iov = { (char *) buf + sl.weights[p].offs, n };
-        const ssize_t r = moe_stream_preadv(fd, &iov, 1, (int64_t) (sl.file_off[p] + (size_t) expert*n));
+        const ssize_t r = moe_stream_preadv(moe_stream_shard_fd(sl, p, fd), &iov, 1, (int64_t) (sl.file_off[p] + (size_t) expert*n));
 
         if (r < 0) {
             return -1;
@@ -6224,7 +6494,7 @@ void llama_moe_stream::io_loop_t(int ith) {
                         const int64_t f_off0 = (int64_t) (bsl.file_off[proj_i] + (size_t) batch[0].expert*w.size);
                         const size_t  want_b = (size_t) nb * w.size;
                         bool bok = false;
-                        const int rfd = io_fd(ith);
+                        const int rfd = bsl.file_shard[proj_i] > 0 ? shard_fd(bsl.file_shard[proj_i]) : io_fd(ith);
                         for (int att = 0; att <= read_retries; att++) {
                             if (att > 0) {
                                 std::this_thread::sleep_for(std::chrono::microseconds(read_retry_us));
@@ -10496,12 +10766,12 @@ void llama_moe_stream::idle_setup() {
     if (io_threads.empty()) {
         return;   // a plan only: nothing reads
     }
-    if (sh_on || rec_on() || rec_ev_on) {
+    if (sh_on || rec_active() || rec_ev_on) {
         if (win_on) {   // said, not silent (the window needs the usage table)
             win_on = false;
             fprintf(stderr, "%s: --moe-stream-window is not used with --moe-stream-record (it ranks by the usage table)\n", __func__);
         }
-        fprintf(stderr, "%s: --moe-stream-idle-load / --moe-stream-read-ahead are not used with %s\n", __func__, rec_on() || rec_ev_on
+        fprintf(stderr, "%s: --moe-stream-idle-load / --moe-stream-read-ahead are not used with %s\n", __func__, rec_active() || rec_ev_on
                 ? "--moe-stream-record (its events would count idle reads as needed reads)"
                 : "moving shares (built for fixed pools)");
         if (p1.fill_start) {
@@ -12487,7 +12757,7 @@ int64_t llama_moe_stream::remap_needed(llama_moe_stream_layer & sl, const int32_
         int64_t t_op0, std::unique_lock<std::mutex> & lock) {
 
     // What is in RAM, before anything of this call touches the pools. Decode words only, one token.
-    if (rec_logit_t && n_tok == 1 && wave == 0 && decode_phase) {
+    if (rec_active() && n_tok == 1 && wave == 0 && decode_phase) {
         rec_stage_state(sl, ids, n);
     }
     if (es_on && wave == 0) {
@@ -14013,7 +14283,7 @@ void llama_moe_stream::rec_stage_done(llama_moe_stream_layer & sl, const int32_t
     rec_s_t0[il] = t0;
     rec_s_t1[il] = t1;
 
-    if (sl.il == rec_last) {
+    if (sl.il == rec_last && !rec_dir.empty()) {
         rec_append(sl);
     }
 }
@@ -14089,7 +14359,7 @@ void llama_moe_stream::rec_word_end(int64_t t_us) {
 // (the bias of every streamed layer, the grouping, the weight scale) come from the model, which the engine
 // does not see, so llama_moe_stream_print_stats() passes them as a json fragment.
 void llama_moe_stream::rec_write(const std::string & router_json) {
-    if (!rec_logit_t) {
+    if (!rec_logit_t || rec_dir.empty()) {
         return;
     }
 
@@ -14514,8 +14784,11 @@ void llama_moe_stream_remap(ggml_tensor * dst, const ggml_tensor * a, int ith, i
     llama_moe_stream_stash_real(sl, ids, n, n_tok);
     maybe_append_pred_scores(mgr, sl, w, n_tok);
     maybe_append_pred_input(mgr, sl, w, n_tok);
+    if (mgr->cb) {
+        mgr->cb->word(sl, w, n_tok);   // the correction builder samples the same staged word
+    }
 
-    if (mgr->rec_on() && w->w == 0 && n_tok == 1 && mgr->decode_phase) {
+    if (mgr->rec_active() && w->w == 0 && n_tok == 1 && mgr->decode_phase) {
         mgr->rec_stage_done(*sl, ids, n, t0_op, ggml_time_us());
     }
 
@@ -14694,8 +14967,11 @@ static void llama_moe_stream_remap_after(llama_moe_stream * mgr, llama_moe_strea
     llama_moe_stream_stash_real(sl, ids, n, n_tok);
     maybe_append_pred_scores(mgr, sl, w, n_tok);
     maybe_append_pred_input(mgr, sl, w, n_tok);
+    if (mgr->cb) {
+        mgr->cb->word(sl, w, n_tok);   // the correction builder samples the same staged word
+    }
 
-    if (mgr->rec_on() && w->w == 0 && n_tok == 1 && mgr->decode_phase) {
+    if (mgr->rec_active() && w->w == 0 && n_tok == 1 && mgr->decode_phase) {
         mgr->rec_stage_done(*sl, ids, n, t_layer0, ggml_time_us());
     }
 
