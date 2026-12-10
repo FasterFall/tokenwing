@@ -944,7 +944,7 @@ struct common_params {
     bool        moe_stream_srv_set = false;       //   engine's RAM plan); other tools leave it unset
     int64_t     moe_stream_other_rest = 0;        // llama-server, the measured rest of the process in bytes, 0 = default
     int32_t     moe_stream_guess_top      = 0;    // with plan 1, ranks 1..K of a decode word's 1-ahead guess on the list (0 = off)
-    int32_t     moe_stream_lookahead      = 2;    // guesses for the layers 1..N ahead (1 = the 1-ahead guess only)
+    int32_t     moe_stream_lookahead      = 1;    // guesses for the layers 1..N ahead (1 = the 1-ahead guess only; 2 cost ~2 ms/token of GPU guess work on the RX 7900 XTX reference decode without lowering the SSD stall)
     bool        moe_stream_lookahead_set  = false; // given on the command line: a default that cannot run falls back without a line
     int32_t     moe_stream_guess_pace     = 1;    // new entries per far guess and target
     int32_t     moe_stream_plan_old_order = 0;    // test only - the list's old order

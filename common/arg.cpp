@@ -971,7 +971,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 if (params.moe_stream_plan == 1) {
                     if (!has("--moe-stream-drop-stale"))     { params.moe_stream_drop_stale     = 1; }
                     if (!has("--moe-stream-needed-early"))   { params.moe_stream_needed_early   = 1; }
-                    if (!has("--moe-stream-lookahead"))      { params.moe_stream_lookahead      = 2; }
+                    if (!has("--moe-stream-lookahead"))      { params.moe_stream_lookahead      = 1; }
                     if (!has("--moe-stream-guess-combined")) { params.moe_stream_guess_combined = 1; }
                     if (!has("--moe-stream-wordstart"))      { params.moe_stream_wordstart      = 2; }
                     if (!has("--moe-stream-protect-named"))  { params.moe_stream_protect_named  = 1; }
@@ -4160,7 +4160,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--moe-stream-lookahead"}, "N",
         "each streamed layer also guesses the streamed layers 2..N ahead (the recorder's lead-d guess: the target's router "
         "on this layer's guess input); the waiting list keeps votes and the latest rank per entry and is re-sorted once per layer "
-        "(live before dropped, top k before extra ranks, nearest target, more votes, better rank) (default: 2, recommended; 1 = the 1-ahead guess only, max 8). "
+        "(live before dropped, top k before extra ranks, nearest target, more votes, better rank) (default: 1; 2 adds the far guesses' GPU work, ~2 ms/token on the reference decode, for more prefetch lead on slower storage; max 8). "
         "N > 1 needs --moe-stream-plan 1 and --moe-stream-drop-stale 1: without them the default falls back to 1 by itself and a value you give is switched off with one line; "
         "only decode calls of one token use it (other call shapes keep the 1-ahead guess); refused at load on an architecture whose graph does not build the far guesses",
         [](common_params & params, int value) {
