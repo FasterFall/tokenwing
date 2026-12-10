@@ -5085,11 +5085,17 @@ void llama_context::lend_clear() {
     if (!lend_bufs.empty()) {
         ms->lend_free_pieces(lend_bufs_old);
         lend_bufs_old = std::move(lend_bufs);
+        lend_bufs.clear();
+        lend_U.clear();
+        lend_start.clear();
+        // The graphs carry the pieces they were allocated in, so giving up a real lend invalidates them. The
+        // grow/no-grow flag flip alone does not: it steers allocations, and a reused graph allocates nothing - it
+        // only gets its inputs written. Before this, a reply word's give-back and the next prompt call's
+        // plain_no_grow each bumped the generation, so every speculative-decoding verify call (a prompt call
+        // between words) rebuilt its graphs: measured on qwen4exp + draft-mtp at 9.5 ms of build per 4-row
+        // verify call, reused=0 on all 42 of them, while the shape-identical words reuse at ~0.2 ms
+        lend_gen += 1;
     }
-    lend_bufs.clear();
-    lend_U.clear();
-    lend_start.clear();
-    lend_gen += 1;
 }
 
 // VRAM lending, decode: a reply word gives the places back (before set_decode: the fills refill them); a prompt call of at most
@@ -5111,10 +5117,11 @@ void llama_context::lend_call_start(bool dec, int64_t T, int64_t kv) {
         if (lend_no_grow && lend_bufs.empty()) {
             return;   // (already so: no re-plan)
         }
-        lend_clear();
+        lend_clear();   // (bumped the generation if it gave up a real lend)
         ggml_backend_sched_set_fixed_chunks(sched.get(), backend_ptrs[(size_t) lend_be], nullptr, 0, false);
         lend_no_grow = true;
-        lend_gen += 1;
+        // (no bump for the flag itself: it steers allocations, and a reused graph allocates nothing - the
+        //  per-round bump here rebuilt every speculative-decoding verify call, see lend_clear)
     };
     const int64_t need = ms->lend_need(T, kv);
     if (T <= ms->p1.vram_lend_short || need <= ms->lend_real) {
