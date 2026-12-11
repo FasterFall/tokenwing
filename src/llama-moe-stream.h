@@ -2569,6 +2569,16 @@ struct llama_moe_stream {
     // (no CUDA call) / after the event wait, the time in the hook, the splits that took the plain path because an input was not in
     // the slot; the helper's waits on "guess done" by the same rule
     int64_t               n_rd_split = 0, n_rd_ready = 0, n_rd_event = 0, t_rd_us = 0, n_rd_uncovered = 0;
+    // the scheduler asks the hook twice per CPU split: a probe (cpys == NULL) and the fill. The fill of the
+    // same split re-walks the same inputs against the same mark sources; that scan is memoized on the probe.
+    // Keyed by (inputs array, n_inputs, call number) - the split's array is stable between the two calls, and
+    // a different split of the same call has a different array. The wait and the copies are NOT memoized.
+    static constexpr int  RD_MEMO_MAX = 96;                    // same cap as the hook's which[] array
+    struct ggml_tensor ** rd_memo_inputs = nullptr;
+    int32_t               rd_memo_n = 0;
+    uint32_t              rd_memo_seq = 0;
+    int32_t               rd_memo_il = -1;
+    int32_t               rd_memo_cov[RD_MEMO_MAX] = {};       // per input: the mark source's byte offset in the slot
     int64_t               n_ne_ready = 0, n_ne_event = 0;
     bool                  rd_uncovered_said = false;
     // Graph builds that left a layer without the router mark because its inputs do not fit the slot (not contiguous,

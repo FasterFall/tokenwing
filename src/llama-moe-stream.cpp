@@ -9879,6 +9879,16 @@ void llama_moe_stream::ne_gpu_setup(const std::vector<ggml_backend_dev_t> & rout
 // call's number (acquire load) = the data is there, no CUDA call; else the "router done" event, then the check again. The split's
 // GPU work was issued before this split, so the event belongs to this call ("enqueued before waited").
 bool llama_moe_stream::rd_input_hook(ggml_backend_t split_backend, int n_inputs, ggml_tensor ** inputs, ggml_tensor ** cpys) {
+    // The fill of a split already probed in this call (same inputs array, same call number) reuses the probe's
+    // match; the wait and the copies below run identically either way.
+    int32_t il = -1;
+    int32_t cov[RD_MEMO_MAX];
+    bool    memo_hit = cpys != nullptr && inputs == rd_memo_inputs && n_inputs == rd_memo_n &&
+                       n_inputs <= RD_MEMO_MAX && ne_call_seq == rd_memo_seq;
+    if (memo_hit) {
+        il = rd_memo_il;
+        memcpy(cov, rd_memo_cov, sizeof(int32_t) * (size_t) n_inputs);
+    } else {
     const ggml_tensor * mk = nullptr;
     for (int i = 0; i < n_inputs; i++) {
         if (inputs[i]->flags & (int32_t) LLAMA_MOE_STREAM_TENSOR_ROUTER_MARK) {
@@ -9889,7 +9899,7 @@ bool llama_moe_stream::rd_input_hook(ggml_backend_t split_backend, int n_inputs,
     if (mk == nullptr || !(ne_gpu_graph() || ps_ub) || !llama_cpu_moe_api()->backend_is_cpu(split_backend)) {   // or a prompt-split ubatch
         return false;
     }
-    const int32_t il = mk->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1];
+    il = mk->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1];
     if (!ne_rd_layer_on(il)) {
         moe_stream_fail("router done: a router mark for layer %d, which has no router slot", il);
     }
@@ -9907,19 +9917,18 @@ bool llama_moe_stream::rd_input_hook(ggml_backend_t split_backend, int n_inputs,
         o += (int64_t) GGML_PAD(ggml_nbytes(t), 16);
         n_src++;
     }
-    int which[GGML_MAX_SRC * 8];
-    if (n_inputs > (int) (sizeof(which)/sizeof(which[0]))) {
+    if (n_inputs > RD_MEMO_MAX) {   // the old which[] cap: the memo array's size is that cap
         return false;
     }
     for (int i = 0; i < n_inputs; i++) {
-        which[i] = -1;
+        int which = -1;
         for (int k = 0; k < n_src; k++) {
             if (inputs[i]->data == src[k]->data && ggml_nbytes(inputs[i]) == ggml_nbytes(src[k]) && ggml_is_contiguous(inputs[i])) {
-                which[i] = k;
+                which = k;
                 break;
             }
         }
-        if (which[i] < 0) {
+        if (which < 0) {
             if (cpys == nullptr) {
                 n_rd_uncovered += 1;
                 if (!rd_uncovered_said) {
@@ -9931,9 +9940,17 @@ bool llama_moe_stream::rd_input_hook(ggml_backend_t split_backend, int n_inputs,
             }
             return false;
         }
+        cov[i] = (int32_t) off[which];   // the slot holds the sources packed contiguously at these offsets
     }
-    if (cpys == nullptr) {
+    // keep it for the fill of this very split (the scheduler's probe -> fill pair)
+    rd_memo_inputs = inputs;
+    rd_memo_n      = n_inputs;
+    rd_memo_seq    = ne_call_seq;
+    rd_memo_il     = il;
+    memcpy(rd_memo_cov, cov, sizeof(int32_t) * (size_t) n_inputs);
+    if (cpys == nullptr) {   // the probe asked only whether the slot covers the inputs: no wait, no copies
         return true;
+    }
     }
     const int64_t t0  = ggml_time_us();
     uint32_t *    ctr = rd_counter(il);
@@ -9978,7 +9995,7 @@ bool llama_moe_stream::rd_input_hook(ggml_backend_t split_backend, int n_inputs,
     for (int i = 0; i < n_inputs; i++) {
         GGML_ASSERT(cpys[i] != nullptr && cpys[i]->data != nullptr && ggml_is_contiguous(cpys[i]) &&
                     ggml_nbytes(cpys[i]) == ggml_nbytes(inputs[i]));
-        memcpy(cpys[i]->data, slot + off[which[i]], ggml_nbytes(inputs[i]));
+        memcpy(cpys[i]->data, slot + cov[i], ggml_nbytes(inputs[i]));
     }
     n_rd_split += 1;
     t_rd_us    += ggml_time_us() - t0;
