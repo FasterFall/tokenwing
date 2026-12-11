@@ -669,6 +669,14 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
             small_k && ncols_dst == 1) {
         return MMVQ_RDNA4_SHORT_ROWS_PER_BLOCK;
     }
+    // RDNA: a one-column q8_0 matvec of a big nrows (the LM head, the hc gates) streams each row's blocks at
+    // 32-bit loads; two rows per block halves the block count and doubles the in-flight weight loads. Every row
+    // still keeps the whole block's threads with the identical kbx -> thread mapping and the identical
+    // warp-order finalization, so each row's sum is bit-identical to rows_per_block 1.
+    if ((table_id == MMVQ_PARAMETERS_RDNA3_0 || table_id == MMVQ_PARAMETERS_RDNA2 || table_id == MMVQ_PARAMETERS_RDNA4) &&
+            ncols_dst == 1 && !small_k && type == GGML_TYPE_Q8_0) {
+        return 2;
+    }
     return 1;
 }
 
