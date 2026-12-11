@@ -3483,6 +3483,13 @@ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
     return true;
 }
 
+// true when the rope of an rms_norm+mul+rope chain uses the multi-section modes of qwen4exp (mrope/imrope)
+static bool ggml_cuda_rms_norm_mul_rope_mrope(const ggml_tensor * /*rms_norm*/, const ggml_tensor * /*mul*/,
+                                              const ggml_tensor * rope) {
+    const int mode = ((const int32_t *) rope->op_params)[2];
+    return mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE;
+}
+
 static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm,
                                                     const ggml_tensor * mul,
                                                     const ggml_tensor * rope) {
@@ -3515,14 +3522,31 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         return false;
     }
 
-    // the fused kernel handles the norm/neox rope modes only
+    // the fused kernel handles the norm/neox rope modes and the multi-section rope modes of qwen4exp
+    // (rope_multi with the mrope sections in op_params: the same section -> position row as the plain kernel)
     const int mode = ((const int32_t *) rope->op_params)[2];
-    if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX) {
+    if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX &&
+        mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) {
         return false;
+    }
+    if (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE) {
+        const int32_t * sec = (const int32_t *) rope->op_params + 11;
+        if (sec[0] <= 0 && sec[1] <= 0 && sec[2] <= 0) {
+            return false;   // the plain kernel asserts here; no sections, nothing to map
+        }
+        if (ggml_nelements(rope->src[1]) < 4 * rms_norm->src[0]->ne[2]) {
+            return false;   // the section rows of pos (t/h/w/extra) must all be there
+        }
     }
 
     const int n_dims = ((const int32_t *) rope->op_params)[1];
     if (n_dims % 2 != 0 || rope->src[0]->ne[0] % 2 != 0) {
+        return false;
+    }
+
+    // the float4 norm mirror covers rows of up to 4096 floats; wider mrope rows keep the plain kernels
+    if ((mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE) &&
+            rms_norm->src[0]->ne[0] % 4 == 0 && rms_norm->src[0]->ne[0] / 4 > 1024) {
         return false;
     }
 
@@ -4020,6 +4044,10 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const ggml_tensor * set_rows = cgraph->nodes[node_idx + 4];
 
         if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}}) &&
+            // qwen4exp's K streams the rope into a set_rows cache write: that chain stays on the
+            // pair + rope_fused path (the triple matches the unfused bits in static graphs but the
+            // streaming engine's split waves order the shared rope slot differently - under investigation)
+            !ggml_cuda_rms_norm_mul_rope_mrope(rms_norm, mul, rope) &&
             ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope) &&
             ggml_cuda_should_fuse_rope_set_rows(rope, view, set_rows)) {
             int out_nodes[] = { node_idx + 4 };
@@ -4032,7 +4060,12 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const ggml_tensor * mul      = cgraph->nodes[node_idx + 1];
         const ggml_tensor * rope     = cgraph->nodes[node_idx + 2];
 
-        if (ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope)) {
+        // the K stream case again: a set_rows consumer behind the rope belongs to the 5-node chain above
+        const bool k_stream = node_idx + 4 < cgraph->n_nodes &&
+                              cgraph->nodes[node_idx + 3]->op == GGML_OP_VIEW &&
+                              cgraph->nodes[node_idx + 4]->op == GGML_OP_SET_ROWS;
+        if (!(k_stream && ggml_cuda_rms_norm_mul_rope_mrope(rms_norm, mul, rope)) &&
+                ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope)) {
             int out_nodes[] = { node_idx + 2 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
         }
