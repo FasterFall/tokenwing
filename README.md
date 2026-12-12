@@ -1,3 +1,5 @@
+This fork comes with additional performance optimizations, as well as the ability to run your different GGUFs.
+
 ## Running your own GGUF
 
 *Fork notes. The original README starts below the line.*
