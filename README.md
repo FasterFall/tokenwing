@@ -1,3 +1,61 @@
+## Running your own GGUF
+
+*Fork notes. The original README starts below the line.*
+
+TokenWing ships three models, but this fork runs **any GGUF of a supported architecture** — community quants from Hugging Face included, no conversion needed. Supported today: `flint` (Flint 40B), `bailingmoe3` (Ling 3.0 Flash), `qwen4exp` (Qwen 3.8 Flash Next) — the engine prints the name at start. A model of any other architecture isn't streamed — it behaves like plain llama.cpp, which means a model bigger than your RAM just fails to load.
+
+### Two main needed commands
+
+```bash
+build/bin/autotuner --file MODEL.gguf        # measures your PC, prints the flags for it (or you could do tune it manually)
+build/bin/llama-server -m MODEL.gguf --moe-stream model -c 32768 <flags from its output>
+```
+
+`--moe-stream model` tells the engine to read experts out of the GGUF right where they are. Nothing to prepare, no extra disk. A model split into several files? Point at the first part.
+
+### Files the engine leaves beside your model
+
+| File | Where it comes from | What it is |
+|---|---|---|
+| `MODEL.gguf.correction` | the engine, on the first run | learned fix-up that makes its expert predictions hit more often |
+| `MODEL.gguf.usage.json` | the engine, always | running count of which experts the model actually picks |
+| `MODEL.vram-experts.json` | you, only if you want | a "these experts are hot" shortlist, see below |
+
+The first run spends its first few thousand words learning the correction — it's noticeably slower, then the file is written and every later run starts fast. Keep the model folder writable. Deleting the correction just makes the engine relearn it; copying it between different quants does nothing, the engine checks it belongs to this exact file and refuses with one line. (Power users can train a better one from recordings: [Adding a model](docs/adding-a-model.md).)
+
+The `vram-experts.json` is an optional head start for the GPU cache: the engine normally learns which experts are hot while you chat, and this file lets it skip that. One command makes it from the usage file:
+
+```bash
+python3 tokenwing-tools/experts/usage_to_vram_experts.py MODEL.vram-experts.json MODEL.gguf.usage.json --used 10
+```
+
+then run with `--moe-stream-vram-experts-file MODEL.vram-experts.json` added to your command.
+
+### The other layout: an experts sidecar
+
+Some setups read faster from a second file that holds the expert weights in one packed sequence instead of scattered through the GGUF. Most setups don't — same bytes, one copy extra on disk. If you want it, two commands, and it only helps when the GGUF's layout is hostile (odd drive alignment, a slow drive, experts on a different disk than the model):
+
+```bash
+python3 tokenwing-tools/experts/expert_index.py MODEL.gguf -o MODEL.index.json
+python3 tokenwing-tools/experts/expert_repack.py MODEL.gguf --index MODEL.index.json -o MODEL.experts
+```
+
+then `--moe-stream MODEL.experts.json` instead of `--moe-stream model` (note: the `.json` — the big `MODEL.experts` is the data, the json is its map). One difference: sidecar runs don't learn or use the correction on their own — add `--moe-stream-correction auto` and they do, and it finds the same file the model mode left beside the GGUF. Size: roughly the model's expert bytes — for a 180B MoE quant that's 40-70 GB, so check free space first. Tools need Python 3 + numpy; `verify_sidecar.py` checks the result. Full detail: [Adding a model](docs/adding-a-model.md).
+
+### Flags worth knowing
+
+| Flag | |
+|---|---|
+| `--moe-stream model` | the one you need |
+| `--moe-stream FILE.json` | use a sidecar instead (above) |
+| `--moe-stream-correction auto` | recalibrate and use the correction; on its own only `--moe-stream model` does this |
+| `--moe-stream-vram-experts-file FILE` | hot-expert head start for the VRAM cache |
+| `--moe-stream-plan-only` | print what would stream, how much RAM, and exit — good first sanity check |
+
+Everything else is in [Settings](docs/settings.md).
+
+---
+
 <p align="center">
   <img src="docs/images/tokenwing.png" alt="TokenWing" width="720">
 </p>
