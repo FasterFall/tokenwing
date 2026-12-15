@@ -898,6 +898,7 @@ struct common_params {
     int64_t     moe_stream_vram_growth = 0;         // what the CUDA runtime adds lazily after the load-time check, bytes, 0 = derived
     std::string moe_stream_correction = "";         // the trained correction file of the router-trick guess, "" = off; the words `model` and `auto`
     int32_t     moe_stream_correction_words = 0;    // decode words the correction builder samples, 0 = the default
+    int32_t     moe_stream_corr_q8 = 0;             // 1 = the folded correction matrices as Q8_0, 0 = F32 (the old behaviour)
     int32_t     moe_stream_idle_load = 0;           // 1 = idle-time loading of empty RAM slots from the usage table; 2 = also every RAM slot filled before the model counts as loaded
     std::string moe_stream_usage_file = "";         // the usage table's path, "" = <sidecar>.usage.json
     int32_t     moe_stream_idle_pause_ms = 0;       // no call for this long = idle, 0 = 500

@@ -4542,6 +4542,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_internal());
     add_opt(common_arg(
+        {"--moe-stream-corr-q8"}, "0|1",
+        "1 = the correction's folded guess matrices W' are kept as Q8_0 instead of F32: a quarter of their bytes and of the weight "
+        "traffic of the guess matvecs that read them (the guess is the only reader; every layer's real routing keeps its own "
+        "weights). Needs n_embd a multiple of 32, else the flag has no effect and one line says why. 0 = F32 (the behaviour until "
+        "now). Only with --moe-stream-correction (default: 0)",
+        [](common_params & params, int value) {
+            params.moe_stream_corr_q8 = std::min(std::max(value, 0), 1);
+        }
+    ).set_internal());
+    add_opt(common_arg(
         {"--moe-stream-idle-load"}, "0|1|2",
         "1 = idle-time loading: after the model is loaded, and after every request once no call has come for --moe-stream-idle-pause, "
         "EMPTY RAM slots are filled with the most-used experts of the usage table (--moe-stream-usage-file), at the lowest read "

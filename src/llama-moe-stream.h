@@ -200,6 +200,7 @@ struct llama_moe_stream_p1 {
                                            // whose weights the weight walk already counted); also raises ctx_dft's
                                            // compute reserve to 1 GiB: a second context, its own graphs and pinned ring
     std::string correction_file;   // --moe-stream-correction FILE: the trained correction of the router-trick guess, "" = off
+    bool        corr_q8 = false;   // --moe-stream-corr-q8 1: the folded W' tensors are built as Q8_0 (needs n_embd a multiple of 32); false = F32
     uint64_t    correction_base = 0, correction_size = 0;   // the file is the `size` bytes at `base` of correction_file (the word `model`: data appended to the model file); 0 = the whole file
     bool        correction_build = false;      // the correction resolved to nothing and can be fitted by the run (a raw model file, or the word `auto`): llama_moe_stream gets a builder
     std::string correction_build_out;          // where the built file goes (the model file's name + ".correction")

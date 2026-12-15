@@ -491,6 +491,7 @@ extern "C" {
         const char * moe_stream_correction;     // the trained correction file of the router-trick guess, NULL = none
                                             // the words `model` (the data appended to a TokenWing model file) and `auto` (file, built file, or fit one)
         int32_t      moe_stream_correction_words; // decode words the correction builder samples, 0 = the default
+        int32_t      moe_stream_corr_q8;         // 1 = the folded correction matrices W' are kept as Q8_0 (a quarter of the bytes and of the guess matvec's weight traffic; the guess reads them with its own F32 activation), 0 = F32 as before. Guess-only: no layer's real routing is touched.
         int32_t      moe_stream_idle_load;      // 1 = idle-time loading (empty RAM slots filled from the usage table), 2 = 1 + every RAM slot filled before the model counts as loaded, 0 = off
         const char * moe_stream_usage_file;     // the usage table's path, NULL = next to the sidecar (<sidecar>.usage.json)
         int32_t      moe_stream_idle_pause_ms;  // no call for this long = idle, 0 = 500
@@ -2380,6 +2381,7 @@ extern "C" {
             int32_t     lazy_mode,       // -lzm (enum llama_lazy_mode); the word table counts as RAM of ours only with OFF
             const char * correction,     // --moe-stream-correction FILE (its tensors count as RAM when no discrete GPU is registered), NULL = none
             int32_t     pred_shared,     // --moe-stream-pred-shared (the file is used only with 1)
+            int32_t     corr_q8,           // --moe-stream-corr-q8 (the plan's W' bytes are Q8_0 with 1, only when n_embd % 32 == 0)
             int32_t     ps_rows,         // --moe-stream-prompt-split's shared slot rows (gpu-waves - 1), 0 = off
             const struct llama_moe_stream_nonpool * nonpool,   // NULL = the fixed reserve
             struct llama_moe_stream_plan * out);

@@ -2416,6 +2416,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 cin.n_embd = hparams.n_embd;  cin.n_expert = hparams.n_expert;
                 cin.n_layer_all = n_layer_all;  cin.n_layer_dense = hparams.n_layer_dense_lead;  cin.n_layer_nextn = hparams.n_layer_nextn;
                 cin.lookahead = params.moe_stream_lookahead;
+                cin.corr_q8 = params.moe_stream_corr_q8;
                 int64_t corr_gpu = 0, corr_ram = 0;
                 for (const auto & [x, b] : llama_moe_correction_plan(cin)) {
                     const bool x_gpu = x < (int) pimpl->dev_layer.size() && pimpl->dev_layer[x].dev != cpu_dev;
@@ -2842,6 +2843,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             p1.correction_build    = cref.build;
             p1.correction_build_out = cref.build_out;
             p1.correction_words    = params.moe_stream_correction_words;
+            p1.corr_q8             = params.moe_stream_corr_q8 != 0;
         }
         p1.idle_load           = params.moe_stream_idle_load >= 1;
         p1.fill_start          = params.moe_stream_idle_load == 2;
@@ -4145,6 +4147,7 @@ bool llama_moe_stream_get_plan(
         int32_t     lazy_mode,
         const char * correction,
         int32_t     pred_shared,
+        int32_t     corr_q8,   // the folded W' would be Q8_0 (only counted so when n_embd % 32 == 0)
         int32_t     ps_rows,
         const struct llama_moe_stream_nonpool * nonpool,
         struct llama_moe_stream_plan * out) {
@@ -4290,6 +4293,7 @@ bool llama_moe_stream_get_plan(
                 cin.arch = arch;  cin.n_embd = (int64_t) mi.n_embd;  cin.n_expert = (int64_t) mi.n_expert;
                 cin.n_layer_all = mi.n_layer_all;  cin.n_layer_dense = mi.n_layer_dense;  cin.n_layer_nextn = mi.n_layer_nextn;
                 cin.lookahead = lookahead > 1 ? lookahead : 1;
+                cin.corr_q8 = corr_q8;
                 for (const auto & [x, b] : llama_moe_correction_plan(cin)) {
                     plan_corr_bytes += b;
                 }
@@ -5073,6 +5077,7 @@ llama_model_params llama_model_default_params() {
         /*.moe_stream_vram_growth      =*/ 0,   // derived
         /*.moe_stream_correction       =*/ nullptr,   // the plain guess
         /*.moe_stream_correction_words =*/ 0,         // the builder's default
+        /*.moe_stream_corr_q8          =*/ 0,           // the folded W' are F32
         /*.moe_stream_idle_load        =*/ 0,         // off
         /*.moe_stream_usage_file       =*/ nullptr,   // next to the sidecar
         /*.moe_stream_idle_pause_ms    =*/ 0,         // 500 ms

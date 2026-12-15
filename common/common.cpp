@@ -1243,6 +1243,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 (int32_t) params.lazy_mode,
                 params.moe_stream_correction.empty() ? NULL : params.moe_stream_correction.c_str(),
                 params.moe_stream_pred_shared,
+                params.moe_stream_corr_q8,
                 params.moe_stream_prompt_split == 1 && params.moe_stream_gpu_waves > 1 ? params.moe_stream_gpu_waves - 1 : 0,
                 params.moe_stream_nonpool_set ? &params.moe_stream_nonpool : NULL,
                 &p);
@@ -1891,6 +1892,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.moe_stream_vram_growth      = params.moe_stream_vram_growth;
     mparams.moe_stream_correction       = params.moe_stream_correction.empty() ? NULL : params.moe_stream_correction.c_str();
     mparams.moe_stream_correction_words = params.moe_stream_correction_words;
+    mparams.moe_stream_corr_q8          = params.moe_stream_corr_q8;
     mparams.moe_stream_idle_load        = params.moe_stream_idle_load;
     mparams.moe_stream_usage_file       = params.moe_stream_usage_file.empty() ? NULL : params.moe_stream_usage_file.c_str();
     mparams.moe_stream_idle_pause_ms    = params.moe_stream_idle_pause_ms;

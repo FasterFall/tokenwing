@@ -6,6 +6,8 @@
 //     W'(X, d) = W_X * g_X[None, :] + Bt          (when X has ffn_norm; one tensor on the buffer type of X's router, plus a tensor of ones on X's ffn_norm buffer type)
 //     W'(X, d) = W_X + Bt                         (on a hyper-connection model with hc_ffn_norm and no ffn_norm, applied to the model's own guess input for X)
 // On a model with ffn_norm, the guess for (X, d) is W' . rms_norm(base) with the ones replacing the gain; on a hyper-connection model it is W' . guess_in(X).
+// --moe-stream-corr-q8 1 keeps the folded W' tensors as Q8_0 instead of F32 (a quarter of the bytes; the guess matvec reads them with an F32 activation,
+// the supported combination). Guess-only: the folded matrix scores candidates for prefetching, the real routing of every layer stays the model's own F32 router.
 // A pair absent from the file, or any refusal, keeps the plain guess. Nothing here changes the real routing of any layer.
 
 #include "ggml.h"
@@ -43,6 +45,7 @@ struct llama_moe_correction_plan_in {
     int64_t     n_embd = 0, n_expert = 0;
     uint32_t    n_layer_all = 0, n_layer_dense = 0, n_layer_nextn = 0;
     int32_t     lookahead = 1;
+    int32_t     corr_q8 = 0;    // --moe-stream-corr-q8: the W' tensors would be Q8_0, not F32 (only when n_embd % 32 == 0)
 };
 std::vector<std::pair<int32_t, int64_t>> llama_moe_correction_plan(const llama_moe_correction_plan_in & in);
 

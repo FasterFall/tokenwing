@@ -27,12 +27,14 @@ std::vector<std::pair<int32_t, int64_t>> llama_moe_correction_plan(const llama_m
     if (h.arch != in.arch || h.n_expert != in.n_expert || h.n_embd != in.n_embd) {
         return out;
     }
+    const bool q8 = in.corr_q8 != 0 && in.n_embd % 32 == 0;   // (load() applies the same guard and says why when the multiple is missing)
+    const int64_t w_bytes = q8 ? (int64_t) in.n_expert * ggml_row_size(GGML_TYPE_Q8_0, (int64_t) in.n_embd) : 0;
     std::map<int32_t, int64_t> per;
     for (const llama_moe_corr_pair & p : h.pairs) {
         if (p.target < (int32_t) in.n_layer_dense || p.target >= (int32_t) (in.n_layer_all - in.n_layer_nextn) || p.lead > std::max<int32_t>(1, in.lookahead)) {
             continue;
         }
-        per[p.target] += (int64_t) p.nbytes;
+        per[p.target] += q8 ? w_bytes : (int64_t) p.nbytes;
     }
     for (auto & [x, b] : per) {
         out.push_back({ x, b + in.n_embd * (int64_t) sizeof(float) });
@@ -166,6 +168,12 @@ void llama_moe_correction::load(const llama_model & model, const llama_moe_strea
     const int64_t n_embd = hp.n_embd, n_exp = hp.n_expert;
     const int64_t norm_elems = has_hc_norm ? n_embd * (int64_t) std::max<uint32_t>(1, hp.dsv4_hc_mult) : n_embd;
     const size_t  nb = (size_t) n_embd * n_exp * sizeof(float);
+    bool corr_q8 = ms.p1.corr_q8;
+    if (corr_q8 && n_embd % 32 != 0) {
+        fprintf(stderr, "llama_moe_correction: --moe-stream-corr-q8 ignored: n_embd %lld is not a multiple of 32 (a Q8_0 row must be whole blocks of 32) - the W' tensors stay F32\n",
+                (long long) n_embd);
+        corr_q8 = false;
+    }
     std::vector<const llama_moe_corr_pair *> use;
     size_t skipped_unused = 0, skipped_shape = 0;
     for (const llama_moe_corr_pair & p : h.pairs) {
@@ -215,7 +223,7 @@ void llama_moe_correction::load(const llama_model & model, const llama_moe_strea
         }
         ctxs.push_back(c);
         for (const llama_moe_corr_pair * p : list) {
-            ggml_tensor * t = ggml_new_tensor_2d(c, GGML_TYPE_F32, n_embd, n_exp);
+            ggml_tensor * t = ggml_new_tensor_2d(c, corr_q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F32, n_embd, n_exp);
             ggml_format_name(t, "moe_corr_w-%d-d%d", p->target, p->lead);
             w[{ p->target, p->lead }] = t;
             dst_of[t] = p;
@@ -258,6 +266,7 @@ void llama_moe_correction::load(const llama_model & model, const llama_moe_strea
     // each wanted pair's bytes are folded and uploaded the moment they are complete; the hash of the whole payload decides at the end, and a mismatch discards everything
     std::vector<float> Wx((size_t) n_embd * n_exp), out(Wx.size()), g((size_t) n_embd);
     std::vector<uint16_t> Wx_half;
+    std::vector<uint8_t> qbuf;   // the Q8_0 image of the folded matrix, with --moe-stream-corr-q8
     std::map<const llama_moe_corr_pair *, ggml_tensor *> tensor_of;
     for (auto & [t, p] : dst_of) {
         tensor_of[p] = t;
@@ -301,7 +310,14 @@ void llama_moe_correction::load(const llama_model & model, const llama_moe_strea
                 }
             }
         }
-        ggml_backend_tensor_set(tensor_of[&p], out.data(), 0, nb);
+        if (corr_q8) {
+            // the rows of the folded matrix are the experts', n_embd % 32 == 0 keeps the Q8_0 blocks whole inside a row
+            qbuf.resize((size_t) ggml_nbytes(tensor_of[&p]));
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, out.data(), qbuf.data(), 0, n_exp, n_embd, nullptr);
+            ggml_backend_tensor_set(tensor_of[&p], qbuf.data(), 0, qbuf.size());
+        } else {
+            ggml_backend_tensor_set(tensor_of[&p], out.data(), 0, nb);
+        }
     }, base);
     if (!bad_stream.empty()) {
         return refuse(bad_stream);
@@ -309,10 +325,10 @@ void llama_moe_correction::load(const llama_model & model, const llama_moe_strea
     n_bytes = total;
     const auto t1 = std::chrono::steady_clock::now();
     fprintf(stderr, "llama_moe_correction: %s: %zu of the file's %zu pairs are guesses this run makes (%zu not: layer / lead not streamed here%s), "
-            "folded W' = %s on the routers' own buffers: %s, %.1f MiB in all; file checked (header, payload sha256 in the same single read as the fold, router-tensor identity %s) in %.1f s, "
+            "folded W' = %s on the routers' own buffers, kept %s: %s, %.1f MiB in all; file checked (header, payload sha256 in the same single read as the fold, router-tensor identity %s) in %.1f s, "
             "read + folded in %.1f s; gate: %s\n", path.c_str(), use.size(), h.pairs.size(), skipped_unused,
             skipped_shape ? format(", %zu with another router type / shape", skipped_shape).c_str() : "",
-            has_hc_norm ? "W_X + Bt" : "W_X*g_X + Bt", buft_names.c_str(), (double) total/1048576.0,
+            has_hc_norm ? "W_X + Bt" : "W_X*g_X + Bt", corr_q8 ? "Q8_0" : "F32", buft_names.c_str(), (double) total/1048576.0,
             h.arch.c_str(), std::chrono::duration<double>(t_checked - t0).count(), std::chrono::duration<double>(t1 - t_checked).count(),
             h.gate_rule.empty() ? "-" : h.gate_rule.c_str());
 }
