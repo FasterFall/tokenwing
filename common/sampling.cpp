@@ -364,7 +364,12 @@ struct common_sampler * common_sampler_init(
                     samplers.push_back(llama_sampler_init_top_k(params.top_k));
                     break;
                 case COMMON_SAMPLER_TYPE_TOP_P:
-                    samplers.push_back(llama_sampler_init_top_p(params.top_p, params.min_keep));
+                    // top-k 1 leaves one token, so top-p cannot change the pick whatever p is (no-op); dropping it lets a
+                    // greedy chain (temp 0 / top-k 1) run on the backend: its top-p otherwise needs a full-vocab
+                    // ARGSORT that the ROCm bitonic path cannot fit in shared memory, which kept every pick on the CPU
+                    if (params.top_k != 1) {
+                        samplers.push_back(llama_sampler_init_top_p(params.top_p, params.min_keep));
+                    }
                     break;
                 case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
                     samplers.push_back(llama_sampler_init_top_n_sigma(params.top_n_sigma));
