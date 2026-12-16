@@ -10618,7 +10618,7 @@ void llama_moe_stream::end_call(bool complete) {
     }
     int64_t vf_wait_us = -1;
     bool    vf_tick_due = false;
-    if (vf_word_end_fn != nullptr && complete && vf_call_one && !vf_no_tick && (vf_words + 1) % p1.vram_follow_tick == 0) {
+    if (vf_word_end_fn != nullptr && complete && vf_call_adapt && !vf_no_tick && (vf_words + 1) % p1.vram_follow_tick == 0) {
         vf_tick_due = true;
         vf_ev_tick  = vf_ev_on && n_ctx_shared == 0 && vf_ctx_be != nullptr;
         if (vf_ev_on && !vf_ev_tick && !vf_ev_multi_said) {
@@ -10724,7 +10724,7 @@ void llama_moe_stream::end_call(bool complete) {
     // run, the host has the word's output; a call that stopped part-way decides nothing). A reply word = a
     // one-token decode call (a call of several sequences' tokens, -np 2, is not counted)
     if (vf_word_end_fn != nullptr) {
-        if (complete && vf_call_one) {
+        if (complete && vf_call_adapt) {
             (this->*vf_word_end_fn)();
         }
         // --moe-stream-vram-end-fill: a complete prompt-end call that vacated the tail fills it now (off: at the first
@@ -18149,6 +18149,9 @@ template <bool FIXED>
 void llama_moe_stream::vf_call_start_t(bool decode, int32_t n_tok) {
     std::unique_lock<std::mutex> lock(mtx);
     vf_call_one = decode && n_tok == 1 && vf_word_ctx;
+    // a speculative / MTP verify call is a decode call of several tokens: its experts count for the follower as a
+    // reply word's do (its swaps and decay then follow the conversation during MTP too)
+    vf_call_adapt = vf_call_one || (decode && vf_word_ctx && n_tok > 1 && n_tok <= 8);
     int32_t max_marks = 0;
     for (const int32_t il : il_of_moe) {
         max_marks = std::max(max_marks, layers[il]->vf_n_marks + layers[il]->vf_n_cb);   // and the copy-backs in flight

@@ -1286,6 +1286,7 @@ struct llama_moe_stream {
     // This call is a one-token decode call (a reply word: the counts' clock and the ticks); the device
     // waits before a tick, outside the engine lock, and their time; calls that needed the room the marks take (drained first)
     bool    vf_call_one = false;
+    bool    vf_call_adapt = false;   // this call's experts count for the follower (also a verify call of several tokens)
     bool    vf_word_ctx = true;   // llama-context says whether this call's context counts reply words (an MTP
                                   // draft context does not: its one-token drafts would otherwise drive the ticks)
     bool    vf_old_waves = false;   // MOE_STREAM_TEST_VF_OLD_WAVES (test only): the old n_waves()
