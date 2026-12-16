@@ -3908,7 +3908,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // A streamed model's output is checked for non-finite values (--moe-stream-out-check N: every prompt call and every Nth reply
         // call; 0 = never), on 256 logits of the last output row: a wrong expert byte becomes NaN in every later row, and the call fails
         // here with one line (its sequences' memory dropped, so nothing reuses it) instead of giving a wrong answer
-        if (auto * ms_o = ctx_moe_stream(); ms_o && t_logits && n_outputs > 0 && ms_o->out_check_due(ubatch.n_tokens > 1)) {
+        // A multi-token decode call (speculative / MTP verify) is a reply call, not a prompt: its 4 rows would
+        // otherwise take the prompt branch of the check (every call, 5.3 ms of device wait each). Decode calls count
+        // as replies and are checked every Nth, as single-token decode is; the check changes no value.
+        const auto * ms_c = ctx_moe_stream();
+        const bool out_check_prompt = !(ms_c && ms_c->is_decode()) && ubatch.n_tokens > 1;
+        if (auto * ms_o = ctx_moe_stream(); ms_o && t_logits && n_outputs > 0 && ms_o->out_check_due(out_check_prompt)) {
             ggml_backend_t be_o = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             const int64_t  nv   = t_logits->ne[0];
             const int64_t  nr   = std::min<int64_t>(256, nv);
