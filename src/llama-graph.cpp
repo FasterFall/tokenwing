@@ -3506,6 +3506,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 }
             };
 
+            // A decode call of several tokens (speculative / MTP verify): the 1-ahead guess reads this layer's router
+            // input instead of the residual + shared expert (--moe-stream-pred-shared's base). The shared expert does
+            // not gate the CPU experts' split then: it is built after them, during the CPU work. The guess only queues
+            // reads; the router, the weights and every expert value are the same numbers, so the output is bit-exact.
+            const bool verify_call = mstream->is_decode() && n_tokens > 1;
             if (mstream->prefetch_on() && msl->pred_il >= 0 && gate_inp_next) {
                 // name_tag "pred": these tensors carry the *predicted* ids of the next layer, and
                 // a trace tool that keys on the name must not record them as that layer's real ones
@@ -3515,7 +3520,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 // Without it the prediction runs on this layer's own router input, whose gain
                 // is the next layer's only if the two ffn_norm gains are the same (measured
                 // that ratio as 1.04 +- 0.04 on average, i.e. that part is worth almost nothing here).
-                ggml_tensor * pred_cur = pred_in ? pred_in : cur;
+                ggml_tensor * pred_cur = (pred_in && !verify_call) ? pred_in : cur;
                 ggml_tensor * pred_probs = nullptr;
                 if (sep_on) {
                     pred_probs = build_moe_probs(pred_cur, gate_inp_next, /* gate_inp_b = */ nullptr,
