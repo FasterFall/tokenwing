@@ -10618,7 +10618,8 @@ void llama_moe_stream::end_call(bool complete) {
     }
     int64_t vf_wait_us = -1;
     bool    vf_tick_due = false;
-    if (vf_word_end_fn != nullptr && complete && vf_call_adapt && !vf_no_tick && (vf_words + 1) % p1.vram_follow_tick == 0) {
+    if (vf_word_end_fn != nullptr && complete && vf_call_adapt && !vf_no_tick && p1.vram_follow_tick > 0 &&
+            vf_words / p1.vram_follow_tick != (vf_words + vf_word_inc) / p1.vram_follow_tick) {
         vf_tick_due = true;
         vf_ev_tick  = vf_ev_on && n_ctx_shared == 0 && vf_ctx_be != nullptr;
         if (vf_ev_on && !vf_ev_tick && !vf_ev_multi_said) {
@@ -17672,23 +17673,26 @@ void llama_moe_stream::vf_setup(ggml_backend_dev_t dev) {
 // selection) and every tick-th word the swaps
 template <bool FIXED>
 void llama_moe_stream::vf_word_end_t() {
-    vf_words += 1;
-    const bool h_recent = vf_words % p1.vram_follow_recent == 0;
-    const bool h_long   = vf_words % p1.vram_follow_longterm == 0;
-    if (h_recent || h_long) {
+    const int64_t w0 = vf_words;
+    vf_words += vf_word_inc;
+    // the decays and ticks fire on the crossings of their periods (a multi-token call steps by its rows)
+    const int sh_recent = p1.vram_follow_recent > 0 ? (int) (vf_words / p1.vram_follow_recent - w0 / p1.vram_follow_recent) : 0;
+    const int sh_long   = p1.vram_follow_longterm > 0 ? (int) (vf_words / p1.vram_follow_longterm - w0 / p1.vram_follow_longterm) : 0;
+    if (sh_recent > 0 || sh_long > 0) {
+        const int sr = std::min(sh_recent, 31), sl_ = std::min(sh_long, 31);
         for (const int32_t il : il_of_moe) {
             auto & sl = *layers[il];
             for (uint32_t e = 0; e < n_expert_total; e++) {
-                if (h_recent) {
-                    sl.vf_recent[e] >>= 1;
+                if (sr > 0) {
+                    sl.vf_recent[e] >>= sr;
                 }
-                if (h_long) {
-                    sl.vf_long[e] >>= 1;
+                if (sl_ > 0) {
+                    sl.vf_long[e] >>= sl_;
                 }
             }
         }
     }
-    if (vf_words % p1.vram_follow_tick == 0 && !vf_no_tick) {
+    if (p1.vram_follow_tick > 0 && w0 / p1.vram_follow_tick != vf_words / p1.vram_follow_tick && !vf_no_tick) {
         vf_tick<FIXED>();
     }
 }
@@ -18152,6 +18156,7 @@ void llama_moe_stream::vf_call_start_t(bool decode, int32_t n_tok) {
     // a speculative / MTP verify call is a decode call of several tokens: its experts count for the follower as a
     // reply word's do (its swaps and decay then follow the conversation during MTP too)
     vf_call_adapt = vf_call_one || (decode && vf_word_ctx && n_tok > 1 && n_tok <= 8);
+    vf_word_inc = (vf_call_adapt && !vf_call_one) ? n_tok : 1;   // its rows advance the follower's word clock
     int32_t max_marks = 0;
     for (const int32_t il : il_of_moe) {
         max_marks = std::max(max_marks, layers[il]->vf_n_marks + layers[il]->vf_n_cb);   // and the copy-backs in flight

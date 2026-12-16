@@ -2067,6 +2067,8 @@ struct llama_moe_stream {
     std::atomic<int64_t> vf_cb_seen{0};   // copy-backs copied so far (the uploader / the sync path; for the failure test's N)
     // counters (engine-wide; decode = reply words)
     int64_t vf_words = 0, vf_ticks = 0, vf_swaps = 0, vf_switches = 0, vf_skip_loading = 0, vf_skip_notram = 0, vf_skip_marks = 0;
+    int32_t vf_word_inc = 1;   // token rows of the current adapt call: a multi-token decode call advances the follower's
+                               // word clock by its rows (its experts count per pick, the decay and tick clock per token)
     int64_t vf_switch_wait = 0, vf_mark_mismatch = 0, vf_marked_prompt = 0, vf_src_ram = 0, vf_src_ssd = 0, vf_src_waited = 0;
     int64_t vf_verified = 0, vf_hysteresis_stop = 0;
     // copy-backs (taken, skipped: no slot / value not above the pool's lowest / the room cap), copied-back experts
