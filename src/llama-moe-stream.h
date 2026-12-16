@@ -2505,7 +2505,11 @@ struct llama_moe_stream {
     int64_t               ps_ubatches = 0, ps_splits = 0;
     bool                  ps_unfit_said = false;
     bool ps_wants(int64_t n_tok) const {            // the graph builder and ps_ubatch: the same rule
-        return ps_slot != nullptr && ne_gpu && vp_on() && vp_n_launch > 0 && !decode_phase && n_tok > 1 && n_tok <= ps_rows && !waves_on_gpu(n_tok);
+        // Multi-token decode (a verify call of 2..8 rows) uses the same CPU-wave prompt split as a prompt ubatch:
+        // the router mark hands its CPU split ids / input / guess / weights and its VRAM pass runs in the GPU launch
+        const bool multi_dec = decode_phase && n_tok > 1 && n_tok <= 8;
+        return ps_slot != nullptr && ne_gpu && vp_on() && vp_n_launch > 0 && n_tok > 1 && n_tok <= ps_rows &&
+            (multi_dec || !decode_phase) && !waves_on_gpu(n_tok);
     }
     // --moe-stream-gpu-wave-skip-zero: n_zero when the LAST n_zero experts of this weight tensor (a GPU wave's tail tensor or
     // g1-ahead set view, a layer's pool or its start-size view, the VRAM pool) are the all-zero slices, else 0 (then the matmul is not marked)
@@ -2517,7 +2521,9 @@ struct llama_moe_stream {
         if (ps_ub) {
             ps_ubatches += 1;
             ne_call_start();
-            psplit_ubatch_start();
+            if (!decode_phase) {                    // a multi-token decode call uses the mark and the GPU-launch VRAM pass only:
+                psplit_ubatch_start();              // no borrowed tail / guess uploader (the VRAM follower owns those in decode)
+            }
         }
     }
     // In a prompt-split ubatch, at layer L's remap op the next streamed layer's
