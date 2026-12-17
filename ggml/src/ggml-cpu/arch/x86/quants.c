@@ -4285,34 +4285,33 @@ void ggml_vec_dot_iq3_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const 
 }
 
 // One IQ3_XXS weight row against nr (1..8) activation rows (q8_K), the same bits as nr calls of
-// ggml_vec_dot_iq3_xxs_q8_K: each block's grid / sign decode (the weight side) is done once and applied to every row,
-// the integer sums are exact in any order, and each row's float accumulation keeps the 1-row kernel's per-block order.
-void ggml_vec_dot_iq3_xxs_q8_K_rows(int n, float * const * s, const void * GGML_RESTRICT vx, const void * const * vy, int nr) {
-    assert(n % QK_K == 0);
-    assert(nr >= 1 && nr <= 8);
-    const block_iq3_xxs * GGML_RESTRICT x = vx;
-    const int nb = n / QK_K;
+// ggml_vec_dot_iq3_xxs_q8_K. The rows go in groups of 4 through a compile-time-width kernel, so the per-row float
+// accumulators stay in registers across the blocks. Per block the weight side (the grid and sign decode) is done once
+// for the group, and each row keeps its own integer sum (exact, so the order of the sums does not matter) and its own
+// float accumulation over the blocks in the 1-row kernel's order, which keeps the bits.
 #if defined(__AVX2__)
+// one kernel per width: a compile-time NR keeps the accumulator arrays in registers
+static void ggml_vec_dot_iq3_xxs_q8_K_rows_avx2_1(int nb, float * const * s, const block_iq3_xxs * GGML_RESTRICT x,
+                                                    const void * const * vy) {
     const uint64_t * signs64 = (const uint64_t *)keven_signs_q2xs;
     uint32_t aux32[2];
-    __m256 accumf[8];
-    for (int r = 0; r < nr; ++r) {
-        accumf[r] = _mm256_setzero_ps();
+    __m256 accf[1];
+    for (int r = 0; r < 1; ++r) {
+        accf[r] = _mm256_setzero_ps();
     }
     for (int i = 0; i < nb; ++i) {
-        const uint8_t * GGML_RESTRICT q3 = x[i].qs;
+        const uint8_t * GGML_RESTRICT q3  = x[i].qs;
         const uint8_t * GGML_RESTRICT gas = x[i].qs + QK_K/4;
-        const block_q8_K * yb[8];
-        const int8_t * q8[8];
-        __m256i sumi1[8], sumi2[8];
-        for (int r = 0; r < nr; ++r) {
-            yb[r] = (const block_q8_K *) vy[r] + i;
-            q8[r] = yb[r]->qs;
-            sumi1[r] = _mm256_setzero_si256();
-            sumi2[r] = _mm256_setzero_si256();
+        const float dx = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const block_q8_K * yb[1];
+        const int8_t * q8[1];
+        __m256i sumi[1];
+        for (int r = 0; r < 1; ++r) {
+            yb[r]   = (const block_q8_K *) vy[r] + i;
+            q8[r]   = yb[r]->qs;
+            sumi[r] = _mm256_setzero_si256();
         }
         for (int ib32 = 0; ib32 < QK_K/32; ib32 += 2) {
-            // weight side, once for all rows
             const __m256i q2_1 = _mm256_set_epi32(iq3xxs_grid[q3[7]], iq3xxs_grid[q3[6]], iq3xxs_grid[q3[5]], iq3xxs_grid[q3[4]],
                                                   iq3xxs_grid[q3[3]], iq3xxs_grid[q3[2]], iq3xxs_grid[q3[1]], iq3xxs_grid[q3[0]]);
             q3 += 8;
@@ -4324,28 +4323,203 @@ void ggml_vec_dot_iq3_xxs_q8_K_rows(int n, float * const * s, const void * GGML_
                                                    signs64[(aux32[0] >>  7) & 127], signs64[(aux32[0] >>  0) & 127]);
             const __m256i s2_2 = _mm256_set_epi64x(signs64[(aux32[1] >> 21) & 127], signs64[(aux32[1] >> 14) & 127],
                                                    signs64[(aux32[1] >>  7) & 127], signs64[(aux32[1] >>  0) & 127]);
-            const uint16_t ls1 = aux32[0] >> 28;
-            const uint16_t ls2 = aux32[1] >> 28;
-            const __m256i m1 = _mm256_set1_epi16(2*ls1+1);
-            const __m256i m2 = _mm256_set1_epi16(2*ls2+1);
-            for (int r = 0; r < nr; ++r) {
-                const __m256i q8_1 = _mm256_loadu_si256((const __m256i *)q8[r]); q8[r] += 32;
-                const __m256i q8_2 = _mm256_loadu_si256((const __m256i *)q8[r]); q8[r] += 32;
-                const __m256i q8s_1 = _mm256_sign_epi8(q8_1, s2_1);
-                const __m256i q8s_2 = _mm256_sign_epi8(q8_2, s2_2);
-                const __m256i dot1  = _mm256_maddubs_epi16(q2_1, q8s_1);
-                const __m256i dot2  = _mm256_maddubs_epi16(q2_2, q8s_2);
-                sumi1[r] = _mm256_add_epi32(sumi1[r], _mm256_madd_epi16(dot1, m1));
-                sumi2[r] = _mm256_add_epi32(sumi2[r], _mm256_madd_epi16(dot2, m2));
+            const __m256i m1 = _mm256_set1_epi16(2*(aux32[0] >> 28) + 1);
+            const __m256i m2 = _mm256_set1_epi16(2*(aux32[1] >> 28) + 1);
+            for (int r = 0; r < 1; ++r) {
+                const __m256i q8_1 = _mm256_loadu_si256((const __m256i *)q8[r]);
+                const __m256i q8_2 = _mm256_loadu_si256((const __m256i *)(q8[r] + 32));
+                q8[r] += 64;
+                const __m256i dot1 = _mm256_maddubs_epi16(q2_1, _mm256_sign_epi8(q8_1, s2_1));
+                const __m256i dot2 = _mm256_maddubs_epi16(q2_2, _mm256_sign_epi8(q8_2, s2_2));
+                sumi[r] = _mm256_add_epi32(sumi[r], _mm256_add_epi32(_mm256_madd_epi16(dot1, m1), _mm256_madd_epi16(dot2, m2)));
             }
         }
-        for (int r = 0; r < nr; ++r) {
-            const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * yb[r]->d;
-            accumf[r] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_add_epi32(sumi1[r], sumi2[r])), accumf[r]);
+        for (int r = 0; r < 1; ++r) {
+            const float d = dx * yb[r]->d;
+            accf[r] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi[r]), accf[r]);
         }
     }
-    for (int r = 0; r < nr; ++r) {
-        *s[r] = 0.25f * hsum_float_8(accumf[r]);
+    for (int r = 0; r < 1; ++r) {
+        *s[r] = 0.25f * hsum_float_8(accf[r]);
+    }
+}
+
+static void ggml_vec_dot_iq3_xxs_q8_K_rows_avx2_2(int nb, float * const * s, const block_iq3_xxs * GGML_RESTRICT x,
+                                                    const void * const * vy) {
+    const uint64_t * signs64 = (const uint64_t *)keven_signs_q2xs;
+    uint32_t aux32[2];
+    __m256 accf[2];
+    for (int r = 0; r < 2; ++r) {
+        accf[r] = _mm256_setzero_ps();
+    }
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t * GGML_RESTRICT q3  = x[i].qs;
+        const uint8_t * GGML_RESTRICT gas = x[i].qs + QK_K/4;
+        const float dx = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const block_q8_K * yb[2];
+        const int8_t * q8[2];
+        __m256i sumi[2];
+        for (int r = 0; r < 2; ++r) {
+            yb[r]   = (const block_q8_K *) vy[r] + i;
+            q8[r]   = yb[r]->qs;
+            sumi[r] = _mm256_setzero_si256();
+        }
+        for (int ib32 = 0; ib32 < QK_K/32; ib32 += 2) {
+            const __m256i q2_1 = _mm256_set_epi32(iq3xxs_grid[q3[7]], iq3xxs_grid[q3[6]], iq3xxs_grid[q3[5]], iq3xxs_grid[q3[4]],
+                                                  iq3xxs_grid[q3[3]], iq3xxs_grid[q3[2]], iq3xxs_grid[q3[1]], iq3xxs_grid[q3[0]]);
+            q3 += 8;
+            const __m256i q2_2 = _mm256_set_epi32(iq3xxs_grid[q3[7]], iq3xxs_grid[q3[6]], iq3xxs_grid[q3[5]], iq3xxs_grid[q3[4]],
+                                                  iq3xxs_grid[q3[3]], iq3xxs_grid[q3[2]], iq3xxs_grid[q3[1]], iq3xxs_grid[q3[0]]);
+            q3 += 8;
+            memcpy(aux32, gas, 8); gas += 8;
+            const __m256i s2_1 = _mm256_set_epi64x(signs64[(aux32[0] >> 21) & 127], signs64[(aux32[0] >> 14) & 127],
+                                                   signs64[(aux32[0] >>  7) & 127], signs64[(aux32[0] >>  0) & 127]);
+            const __m256i s2_2 = _mm256_set_epi64x(signs64[(aux32[1] >> 21) & 127], signs64[(aux32[1] >> 14) & 127],
+                                                   signs64[(aux32[1] >>  7) & 127], signs64[(aux32[1] >>  0) & 127]);
+            const __m256i m1 = _mm256_set1_epi16(2*(aux32[0] >> 28) + 1);
+            const __m256i m2 = _mm256_set1_epi16(2*(aux32[1] >> 28) + 1);
+            for (int r = 0; r < 2; ++r) {
+                const __m256i q8_1 = _mm256_loadu_si256((const __m256i *)q8[r]);
+                const __m256i q8_2 = _mm256_loadu_si256((const __m256i *)(q8[r] + 32));
+                q8[r] += 64;
+                const __m256i dot1 = _mm256_maddubs_epi16(q2_1, _mm256_sign_epi8(q8_1, s2_1));
+                const __m256i dot2 = _mm256_maddubs_epi16(q2_2, _mm256_sign_epi8(q8_2, s2_2));
+                sumi[r] = _mm256_add_epi32(sumi[r], _mm256_add_epi32(_mm256_madd_epi16(dot1, m1), _mm256_madd_epi16(dot2, m2)));
+            }
+        }
+        for (int r = 0; r < 2; ++r) {
+            const float d = dx * yb[r]->d;
+            accf[r] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi[r]), accf[r]);
+        }
+    }
+    for (int r = 0; r < 2; ++r) {
+        *s[r] = 0.25f * hsum_float_8(accf[r]);
+    }
+}
+
+static void ggml_vec_dot_iq3_xxs_q8_K_rows_avx2_3(int nb, float * const * s, const block_iq3_xxs * GGML_RESTRICT x,
+                                                    const void * const * vy) {
+    const uint64_t * signs64 = (const uint64_t *)keven_signs_q2xs;
+    uint32_t aux32[2];
+    __m256 accf[3];
+    for (int r = 0; r < 3; ++r) {
+        accf[r] = _mm256_setzero_ps();
+    }
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t * GGML_RESTRICT q3  = x[i].qs;
+        const uint8_t * GGML_RESTRICT gas = x[i].qs + QK_K/4;
+        const float dx = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const block_q8_K * yb[3];
+        const int8_t * q8[3];
+        __m256i sumi[3];
+        for (int r = 0; r < 3; ++r) {
+            yb[r]   = (const block_q8_K *) vy[r] + i;
+            q8[r]   = yb[r]->qs;
+            sumi[r] = _mm256_setzero_si256();
+        }
+        for (int ib32 = 0; ib32 < QK_K/32; ib32 += 2) {
+            const __m256i q2_1 = _mm256_set_epi32(iq3xxs_grid[q3[7]], iq3xxs_grid[q3[6]], iq3xxs_grid[q3[5]], iq3xxs_grid[q3[4]],
+                                                  iq3xxs_grid[q3[3]], iq3xxs_grid[q3[2]], iq3xxs_grid[q3[1]], iq3xxs_grid[q3[0]]);
+            q3 += 8;
+            const __m256i q2_2 = _mm256_set_epi32(iq3xxs_grid[q3[7]], iq3xxs_grid[q3[6]], iq3xxs_grid[q3[5]], iq3xxs_grid[q3[4]],
+                                                  iq3xxs_grid[q3[3]], iq3xxs_grid[q3[2]], iq3xxs_grid[q3[1]], iq3xxs_grid[q3[0]]);
+            q3 += 8;
+            memcpy(aux32, gas, 8); gas += 8;
+            const __m256i s2_1 = _mm256_set_epi64x(signs64[(aux32[0] >> 21) & 127], signs64[(aux32[0] >> 14) & 127],
+                                                   signs64[(aux32[0] >>  7) & 127], signs64[(aux32[0] >>  0) & 127]);
+            const __m256i s2_2 = _mm256_set_epi64x(signs64[(aux32[1] >> 21) & 127], signs64[(aux32[1] >> 14) & 127],
+                                                   signs64[(aux32[1] >>  7) & 127], signs64[(aux32[1] >>  0) & 127]);
+            const __m256i m1 = _mm256_set1_epi16(2*(aux32[0] >> 28) + 1);
+            const __m256i m2 = _mm256_set1_epi16(2*(aux32[1] >> 28) + 1);
+            for (int r = 0; r < 3; ++r) {
+                const __m256i q8_1 = _mm256_loadu_si256((const __m256i *)q8[r]);
+                const __m256i q8_2 = _mm256_loadu_si256((const __m256i *)(q8[r] + 32));
+                q8[r] += 64;
+                const __m256i dot1 = _mm256_maddubs_epi16(q2_1, _mm256_sign_epi8(q8_1, s2_1));
+                const __m256i dot2 = _mm256_maddubs_epi16(q2_2, _mm256_sign_epi8(q8_2, s2_2));
+                sumi[r] = _mm256_add_epi32(sumi[r], _mm256_add_epi32(_mm256_madd_epi16(dot1, m1), _mm256_madd_epi16(dot2, m2)));
+            }
+        }
+        for (int r = 0; r < 3; ++r) {
+            const float d = dx * yb[r]->d;
+            accf[r] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi[r]), accf[r]);
+        }
+    }
+    for (int r = 0; r < 3; ++r) {
+        *s[r] = 0.25f * hsum_float_8(accf[r]);
+    }
+}
+
+static void ggml_vec_dot_iq3_xxs_q8_K_rows_avx2_4(int nb, float * const * s, const block_iq3_xxs * GGML_RESTRICT x,
+                                                    const void * const * vy) {
+    const uint64_t * signs64 = (const uint64_t *)keven_signs_q2xs;
+    uint32_t aux32[2];
+    __m256 accf[4];
+    for (int r = 0; r < 4; ++r) {
+        accf[r] = _mm256_setzero_ps();
+    }
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t * GGML_RESTRICT q3  = x[i].qs;
+        const uint8_t * GGML_RESTRICT gas = x[i].qs + QK_K/4;
+        const float dx = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const block_q8_K * yb[4];
+        const int8_t * q8[4];
+        __m256i sumi[4];
+        for (int r = 0; r < 4; ++r) {
+            yb[r]   = (const block_q8_K *) vy[r] + i;
+            q8[r]   = yb[r]->qs;
+            sumi[r] = _mm256_setzero_si256();
+        }
+        for (int ib32 = 0; ib32 < QK_K/32; ib32 += 2) {
+            const __m256i q2_1 = _mm256_set_epi32(iq3xxs_grid[q3[7]], iq3xxs_grid[q3[6]], iq3xxs_grid[q3[5]], iq3xxs_grid[q3[4]],
+                                                  iq3xxs_grid[q3[3]], iq3xxs_grid[q3[2]], iq3xxs_grid[q3[1]], iq3xxs_grid[q3[0]]);
+            q3 += 8;
+            const __m256i q2_2 = _mm256_set_epi32(iq3xxs_grid[q3[7]], iq3xxs_grid[q3[6]], iq3xxs_grid[q3[5]], iq3xxs_grid[q3[4]],
+                                                  iq3xxs_grid[q3[3]], iq3xxs_grid[q3[2]], iq3xxs_grid[q3[1]], iq3xxs_grid[q3[0]]);
+            q3 += 8;
+            memcpy(aux32, gas, 8); gas += 8;
+            const __m256i s2_1 = _mm256_set_epi64x(signs64[(aux32[0] >> 21) & 127], signs64[(aux32[0] >> 14) & 127],
+                                                   signs64[(aux32[0] >>  7) & 127], signs64[(aux32[0] >>  0) & 127]);
+            const __m256i s2_2 = _mm256_set_epi64x(signs64[(aux32[1] >> 21) & 127], signs64[(aux32[1] >> 14) & 127],
+                                                   signs64[(aux32[1] >>  7) & 127], signs64[(aux32[1] >>  0) & 127]);
+            const __m256i m1 = _mm256_set1_epi16(2*(aux32[0] >> 28) + 1);
+            const __m256i m2 = _mm256_set1_epi16(2*(aux32[1] >> 28) + 1);
+            for (int r = 0; r < 4; ++r) {
+                const __m256i q8_1 = _mm256_loadu_si256((const __m256i *)q8[r]);
+                const __m256i q8_2 = _mm256_loadu_si256((const __m256i *)(q8[r] + 32));
+                q8[r] += 64;
+                const __m256i dot1 = _mm256_maddubs_epi16(q2_1, _mm256_sign_epi8(q8_1, s2_1));
+                const __m256i dot2 = _mm256_maddubs_epi16(q2_2, _mm256_sign_epi8(q8_2, s2_2));
+                sumi[r] = _mm256_add_epi32(sumi[r], _mm256_add_epi32(_mm256_madd_epi16(dot1, m1), _mm256_madd_epi16(dot2, m2)));
+            }
+        }
+        for (int r = 0; r < 4; ++r) {
+            const float d = dx * yb[r]->d;
+            accf[r] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi[r]), accf[r]);
+        }
+    }
+    for (int r = 0; r < 4; ++r) {
+        *s[r] = 0.25f * hsum_float_8(accf[r]);
+    }
+}
+
+#endif
+
+void ggml_vec_dot_iq3_xxs_q8_K_rows(int n, float * const * s, const void * GGML_RESTRICT vx, const void * const * vy, int nr) {
+    assert(n % QK_K == 0);
+    assert(nr >= 1 && nr <= 8);
+    const block_iq3_xxs * GGML_RESTRICT x = vx;
+    const int nb = n / QK_K;
+#if defined(__AVX2__)
+    int r0 = 0;
+    for (; r0 + 4 <= nr; r0 += 4) {
+        ggml_vec_dot_iq3_xxs_q8_K_rows_avx2_4(nb, s + r0, x, vy + r0);
+    }
+    switch (nr - r0) {
+        case 1: ggml_vec_dot_iq3_xxs_q8_K_rows_avx2_1(nb, s + r0, x, vy + r0); break;
+        case 2: ggml_vec_dot_iq3_xxs_q8_K_rows_avx2_2(nb, s + r0, x, vy + r0); break;
+        case 3: ggml_vec_dot_iq3_xxs_q8_K_rows_avx2_3(nb, s + r0, x, vy + r0); break;
+        default: break;
     }
 #else
     for (int r = 0; r < nr; ++r) {
