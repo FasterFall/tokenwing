@@ -85,6 +85,8 @@ void ggml_vec_dot_iq4_xs_q8_K (int n, float * GGML_RESTRICT s, size_t bs, const 
 // 4 IQ4_XS rows bx bytes apart x one Q8_K vector -> s[0..3]; bit-identical to 4 calls of ggml_vec_dot_iq4_xs_q8_K
 // (x86 only for now; elsewhere 4 calls of it). width / pf as ggml_vec_dot_q5_K_q8_K_x4
 void ggml_vec_dot_iq4_xs_q8_K_x4(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, int width, int pf);
+// One IQ3_XXS weight row against nr (<= 8) q8_K activation rows, the bits of nr 1-row calls (x86 only; see the arch file)
+void ggml_vec_dot_iq3_xxs_q8_K_rows(int n, float * const * s, const void * GGML_RESTRICT vx, const void * const * vy, int nr);
 void ggml_vec_dot_iq3_s_q8_K  (int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 
 // Generic implementation

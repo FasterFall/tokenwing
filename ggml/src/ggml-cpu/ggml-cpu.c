@@ -4431,6 +4431,20 @@ static void ggml_compute_forward_mul_mat_id_one_token(const struct ggml_compute_
         GGML_UNUSED(x4);
         GGML_UNUSED(x4_pf);
 #endif
+#ifdef GGML_CPU_HAVE_MXFP4_X4
+        if (type == GGML_TYPE_IQ3_XXS && gc > 1) {
+            // the weight row's grid decode once for the group's rows (same bits, see ggml_vec_dot_iq3_xxs_q8_K_rows)
+            for (; r < r1; r++) {
+                float * ss[8];
+                const void * vys[8];
+                for (int i = 0; i < gc; i++) {
+                    ss[i]  = ys[i] + r;
+                    vys[i] = qs[i];
+                }
+                ggml_vec_dot_iq3_xxs_q8_K_rows((int) ne00, ss, p + r*nb01, vys, gc);
+            }
+        }
+#endif
         for (; r < r1; r++) {
             const char * wrow = p + r*nb01;
             for (int i = 0; i < gc; i++) {
