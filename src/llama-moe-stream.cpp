@@ -17395,10 +17395,14 @@ int64_t llama_moe_stream::vx_growth_bytes(int64_t n_ubatch, int64_t n_ctx_run, s
     const int64_t scratch = vx_scratch_premapped > 0 ? 0 : vx_scratch_lazy;
     // With --spec-type draft-mtp, ctx_dft (LLAMA_CONTEXT_TYPE_MTP, ubatch <= 256) is built after ctx_tgt's vx_setup on the same GPU,
     // taking its NextN KV/recurrent cache plus its own compute buffer / VMM scratch / CUDA graph, and prompt calls also allocate the pinned H2D ring.
-    const int64_t ub_mtp  = std::min<int64_t>(std::max<int64_t>(1, n_ubatch), 256);
+    const int64_t ub_mtp  = p1.mtp_draft_n_ubatch > 0 ? p1.mtp_draft_n_ubatch
+            : std::min<int64_t>(std::max<int64_t>(1, n_ubatch), 256);
     // the embedded nextn's weights are in the model's own walk; a -md draft's are not, so they ride the growth,
-    // and its second context needs a bigger compute/graph/pinned floor than a mere ubatch term (measured OOM at 192 MiB)
-    const int64_t mtp_floor = p1.mtp_draft_weights > 0 ? ((int64_t) 1024 << 20) : ((int64_t) 192 << 20);
+    // and its second context needs a bigger compute/graph/pinned floor than a mere ubatch term (measured OOM at 192 MiB).
+    // CPU-MoE drafts need a different floor: at ub 256 their compute buffer is ~0.9 GiB, at ub 16 ~64 MiB.
+    const int64_t mtp_floor = p1.mtp_draft_standalone
+            ? (p1.mtp_draft_cpu ? (int64_t) (384 << 20) + ub_mtp*((int64_t) 4 << 20) : ((int64_t) 512 << 20))
+            : ((int64_t) 192 << 20);
     const int64_t mtp_dft = p1.mtp_on_pool_dev
             ? p1.mtp_ctx_bytes + p1.mtp_draft_weights + std::max<int64_t>(mtp_floor, ub_mtp * std::max<int64_t>(2048, n_embd) * 96)
             : 0;

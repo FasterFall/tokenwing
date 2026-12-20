@@ -638,6 +638,8 @@ extern "C" {
                                      // its draft-context bytes up front, so the streamed pools and the whole-layer
                                      // budget are sized AFTER the draft (NULL = none; the embedded-nextn case needs
                                      // nothing here - its block is part of this model's own weight walk)
+        const struct llama_model_tensor_buft_override * mtp_draft_tensor_buft_overrides; // draft placement, NULL = default
+        int32_t mtp_draft_n_ubatch; // effective draft physical ubatch, 0 = use the engine default
     };
 
     // What a server keeps in RAM next to the engine, for the engine's RAM plan: its context snapshots

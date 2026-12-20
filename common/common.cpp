@@ -1984,6 +1984,12 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     // (the draft's own load sees n_layer_nextn > 0 in its file and keeps the embedded accounting instead)
     mparams.mtp_draft_file              = mparams.load_mtp && params.speculative.has_dft() && !params.speculative.draft.mparams.path.empty()
                                         ? params.speculative.draft.mparams.path.c_str() : nullptr;
+    if (mparams.mtp_draft_file) {
+        mparams.mtp_draft_tensor_buft_overrides = params.speculative.draft.tensor_buft_overrides.empty()
+                ? nullptr : params.speculative.draft.tensor_buft_overrides.data();
+        mparams.mtp_draft_n_ubatch = params.speculative.draft.n_ubatch > 0
+                ? params.speculative.draft.n_ubatch : (int32_t) COMMON_MTP_DRAFT_UBATCH_DEFAULT;
+    }
 
     return mparams;
 }

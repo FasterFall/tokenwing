@@ -2001,6 +2001,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         const bool offload_kv = (params.moe_stream_ctx_flags & 4) != 0;
         // the -md MTP draft reservation, probed in the RAM-plan section below, consumed again by the p1.mtp_* setup
         int64_t mtp_draft_w = 0, mtp_draft_ctx = 0, mtp_draft_ram = 0;
+        bool mtp_draft_cpu = false;
         int64_t wl_compute = 0, wl_prewarm = 0;
         {
             const int64_t ub = wl_ub;
@@ -2468,9 +2469,25 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 if (dg) {
                     for (uint32_t it = 0; it < gguf_get_n_tensors(dg); ++it) {
                         const char * nm = gguf_get_tensor_name(dg, it);
-                        if (strcmp(nm, "token_embd.weight") == 0 || strcmp(nm, "output.weight") == 0 ||
+                        if (strcmp(nm, "token_embd.weight") == 0 ||
                             strcmp(nm, "per_layer_token_embd.weight") == 0) {
                             continue;   // lazy-mapped rows, never a device buffer (same rule as this model's load)
+                        }
+                        bool cpu_tensor = false;
+                        if (params.mtp_draft_tensor_buft_overrides) {
+                            for (const auto * ov = params.mtp_draft_tensor_buft_overrides; ov->pattern; ++ov) {
+                                if (!std::regex_search(nm, std::regex(ov->pattern))) {
+                                    continue;
+                                }
+                                ggml_backend_dev_t dev = ggml_backend_buft_get_device(ov->buft);
+                                cpu_tensor = ov->buft == ggml_backend_cpu_buffer_type() ||
+                                        (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU);
+                                break;
+                            }
+                        }
+                        if (cpu_tensor) {
+                            mtp_draft_cpu = true;
+                            continue;   // host-resident bytes do not consume the pool GPU's growth
                         }
                         mtp_draft_w += (int64_t) gguf_get_tensor_size(dg, it);   // the bytes its buffer really occupies
                     }
@@ -2501,7 +2518,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     }
                     gguf_free(dg);
                 }
-                if (mtp_draft_w > 0) {
+                if (mtp_draft_w > 0 || mtp_draft_cpu) {
                     mtp_draft_ram = (int64_t) 1024 << 20;
                     other_bytes += mtp_draft_ram;
                 }
@@ -2819,20 +2836,23 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
             p1.mtp_on_pool_dev = any_on_pool;
             p1.mtp_ctx_bytes   = mtp_ctx;
-        } else if (mtp_draft_w > 0) {
+        } else if (params.mtp_draft_file && params.mtp_draft_file[0]) {
             // the -md MTP draft, probed above in the RAM-plan section: its device weights and its own KV are
             // reserved in this device's end-state growth (vx_growth_bytes's mtp_dft), the same term the embedded
-            // nextn block uses; the compute-buffer floor there grows to 1 GiB for the draft's second context
+            // nextn block uses; the compute-buffer floor there follows the draft's placement and physical ubatch
             p1.mtp_on_pool_dev   = true;
             p1.mtp_ctx_bytes     = mtp_draft_ctx;
             p1.mtp_draft_weights = mtp_draft_w;
+            p1.mtp_draft_standalone = true;
+            p1.mtp_draft_cpu = mtp_draft_cpu;
+            p1.mtp_draft_n_ubatch = params.mtp_draft_n_ubatch;
             fprintf(stderr, "%s: the -md MTP draft '%s' reserves %.2f GiB on %s (its device weights %.2f GiB + its own context %.2f GiB, "
-                    "plus %.2f GiB compute from the derived growth and %.2f GiB host already counted in the RAM plan): "
+                    "plus compute/graphs in the derived growth and %.2f GiB host already counted in the RAM plan): "
                     "the pool and the whole layers are sized after it, --moe-stream-vram-free stays yours\n", __func__,
                     params.mtp_draft_file,
                     (mtp_draft_w + mtp_draft_ctx)/1073741824.0, ggml_backend_dev_name(ms_pool_dev),
                     mtp_draft_w/1073741824.0, mtp_draft_ctx/1073741824.0,
-                    (double) (1024 << 20)/1073741824.0, mtp_draft_ram/1073741824.0);
+                    mtp_draft_ram/1073741824.0);
         }
         {
             const llama_moe_corr_ref cref = llama_moe_correction_ref(params.moe_stream_correction, ml.file_paths[0],
@@ -5166,6 +5186,8 @@ llama_model_params llama_model_default_params() {
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
         /*.mtp_draft_file              =*/ nullptr,
+        /*.mtp_draft_tensor_buft_overrides =*/ nullptr,
+        /*.mtp_draft_n_ubatch          =*/ 0,
     };
 
     return result;

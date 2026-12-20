@@ -3,6 +3,11 @@
 #include "llama.h"
 #include "common.h"
 
+// Draft decode calls carry 1..n_max rows. Reserving for a 256-row prompt ubatch costs ~0.9 GiB
+// of compute buffer with CPU MoE and takes that memory away from the target's resident experts.
+// An explicit --spec-draft-n-ubatch still overrides this default for long-prompt prefill.
+constexpr uint32_t COMMON_MTP_DRAFT_UBATCH_DEFAULT = 16;
+
 struct common_speculative;
 
 // comma separated list the provided types

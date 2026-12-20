@@ -2726,10 +2726,13 @@ common_speculative_init_result::common_speculative_init_result(
     cparams.n_ctx   = llama_n_ctx(ctx_tgt);
     cparams.n_batch = std::max<uint32_t>(cparams.n_batch, llama_n_batch(ctx_tgt));
     if (spec_mtp) {
-        // An MTP draft context runs a non-streamed NextN block without VRAM lending:
-        // cap its physical ubatch at 256 so its compute buffer + MMQ VMM scratch stay compact (~64 MiB).
+        // An MTP draft context runs a non-streamed NextN block without VRAM lending. Decode uses only
+        // a few rows; reserving a 256-row ubatch needlessly takes VRAM from the target's expert pool.
+        // An explicit --spec-draft-n-ubatch overrides the small default for long-prompt prefill.
         const uint32_t ub_in = cparams.n_ubatch > 0 ? cparams.n_ubatch : llama_n_ubatch(ctx_tgt);
-        cparams.n_ubatch = std::min<uint32_t>(ub_in, 256u);
+        const uint32_t ub_cap = params.speculative.draft.n_ubatch > 0
+                ? (uint32_t) params.speculative.draft.n_ubatch : COMMON_MTP_DRAFT_UBATCH_DEFAULT;
+        cparams.n_ubatch = std::min<uint32_t>(ub_in, ub_cap);
     } else if (cparams.n_ubatch == 0) {
         cparams.n_ubatch = llama_n_ubatch(ctx_tgt);
     }
