@@ -3217,8 +3217,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // prompt as their own call: 5,476 + 2,048 + 4) asks for one - so such a piece is a prompt call and its end is marked
         // (before, set_prompt_end never fired in llama-server: no prompt-end wave order, weights or end fill there)
         const bool cont = b.pos[0] > 0;
+        // A speculative verify batch after a partial acceptance starts a few positions behind the
+        // end of the previous verify batch (the rejected tail is rolled back), so the strict
+        // continuation test sent it to the prompt bucket and reset decode_next_pos; allow a small
+        // rollback (n_max is <= 8 here) so every verify call is counted and handled as decode.
         const bool dec  = cont && (n_tokens_all == 1 ||
-                        (n_tokens_all <= 8 && b.pos[0] >= mstream->decode_next_pos && n_outputs_all == n_tokens_all));
+                        (n_tokens_all <= 8 && n_outputs_all == n_tokens_all &&
+                         b.pos[0] >= mstream->decode_next_pos - 8));
         tm_call.kind = dec ? 1 : 0;   // (the call's timing goes where the engine's counters of prompt and decode go)
 
         mstream->vf_word_ctx = cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP;   // VRAM follow's reply words
