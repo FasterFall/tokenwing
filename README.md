@@ -1,3 +1,5 @@
+This fork comes with additional performance optimizations, as well as the ability to run your different GGUFs.
+
 ## Running your own GGUF
 
 *Fork notes. The original README starts below the line.*
@@ -51,6 +53,42 @@ then `--moe-stream MODEL.experts.json` instead of `--moe-stream model` (note: th
 | `--moe-stream-correction auto` | recalibrate and use the correction; on its own only `--moe-stream model` does this |
 | `--moe-stream-vram-experts-file FILE` | hot-expert head start for the VRAM cache |
 | `--moe-stream-plan-only` | print what would stream, how much RAM, and exit — good first sanity check |
+
+### MTP speculative decoding
+
+MTP (`-md DRAFT.gguf --spec-type draft-mtp`) is faster than plain decode on the streamed engine: the multi-token verify batch now runs through the expert-split CPU dispatch, overlaps the GPU expert pass with the CPU wave, and is counted as decode. It needs `--moe-stream-gpu-layers 0` to pay off — the default (`-1`) puts whole MoE layers in VRAM, leaving too few expert places per streamed layer for a verify batch (roughly 28–30% slower than streaming every layer); with `0` it is roughly 28–30% faster than no-MTP (Qwen 3.8 IQ3_XXS, 24 GB GPU).
+
+Example script to run the engine using bash (Qwen 3.8 Flash Next UD-IQ3_XXS + Q4_K_M MTP draft):
+
+```bash
+"tokenwing/build/bin/llama-server" \
+ -m "Qwen FN/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf" \
+ -c 100000 \
+ -ctk f16 \
+ -ctv f16 \
+ --moe-stream model \
+ --moe-stream-correction auto \
+ --moe-stream-vram-experts-file "Qwen FN/Qwen3.8-Flash-Next-UD-Q4_K_XL.vram-experts.json" \
+ --moe-stream-vram-free 512MiB \
+ --moe-stream-elastic 1 \
+ --moe-stream-overlap 1 \
+ --moe-stream-io-threads 16 \
+ --moe-stream-ple-fast 1 \
+ --moe-stream-hc-fused 1 \
+ --moe-stream-qsa-fused 1 \
+ --moe-stream-idle-load 1 \
+ --moe-stream-lookahead 1 \
+ --moe-stream-gpu-layers 0 \
+ -md "Qwen FN/mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf" \
+ --spec-type draft-mtp \
+ --cache-disk "cache" \
+ --cache-disk-gb 10.0 \
+ --cache-disk-checkpoints 4 \
+ --host 127.0.0.1 \
+ --port 34595 \
+ --alias qwen3.8-flash-next \
+ --metrics
+```
 
 Everything else is in [Settings](docs/settings.md).
 
